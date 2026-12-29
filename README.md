@@ -1,7 +1,12 @@
 # Payment engine
 
+[![Tests](https://github.com/vishvam7738/payment-engine/actions/workflows/tests.yml/badge.svg)](https://github.com/vishvam7738/payment-engine/actions/workflows/tests.yml)
+
 A Go service that moves fake money between accounts without losing it or
 charging twice, even when a server is killed in the middle of a payment.
+
+Every push runs all the tests, including the ones that kill the worker. Click the
+badge and open the latest run to see the crash demo's output.
 
 Built with Go, PostgreSQL, Temporal and gRPC. Work in progress.
 
