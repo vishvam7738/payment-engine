@@ -9,12 +9,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
+	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
 const (
@@ -27,20 +29,24 @@ const (
 type server struct {
 	ledger   *ledger.Ledger
 	payments *payments.Service
+	webhooks *webhooks.Service
 	log      *slog.Logger
 }
 
 // New returns a handler for every route.
-func New(l *ledger.Ledger, p *payments.Service, log *slog.Logger) http.Handler {
-	s := &server{ledger: l, payments: p, log: log}
+func New(l *ledger.Ledger, p *payments.Service, w *webhooks.Service, log *slog.Logger) http.Handler {
+	s := &server{ledger: l, payments: p, webhooks: w, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("POST /v1/accounts", s.handle(s.openAccount))
 	mux.HandleFunc("GET /v1/accounts/{id}", s.handle(s.getAccount))
+	mux.HandleFunc("PUT /v1/accounts/{id}/webhook", s.handle(s.setWebhook))
 	mux.HandleFunc("POST /v1/payments", s.handle(s.createPayment))
 	mux.HandleFunc("GET /v1/payments/{id}", s.handle(s.getPayment))
+	mux.HandleFunc("POST /v1/payments/{id}/refunds", s.handle(s.createRefund))
+	mux.HandleFunc("GET /v1/refunds/{id}", s.handle(s.getRefund))
 	return mux
 }
 
@@ -88,6 +94,8 @@ func toAPIError(err error) *apiError {
 		return &apiError{http.StatusNotFound, "account_not_found", "account not found"}
 	case errors.Is(err, payments.ErrNotFound):
 		return &apiError{http.StatusNotFound, "payment_not_found", "payment not found"}
+	case errors.Is(err, payments.ErrRefundNotFound):
+		return &apiError{http.StatusNotFound, "refund_not_found", "refund not found"}
 	case errors.Is(err, payments.ErrKeyReused):
 		return &apiError{http.StatusUnprocessableEntity, "idempotency_key_reused", payments.ErrKeyReused.Error()}
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
@@ -135,6 +143,33 @@ func (s *server) getAccount(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+func (s *server) setWebhook(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := checkText("url", req.URL); err != nil {
+		return err
+	}
+	u, err := url.Parse(req.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return badRequest("url must be a full http or https address")
+	}
+	secret, err := s.webhooks.Set(r.Context(), id, req.URL)
+	if err != nil {
+		return err
+	}
+	// The only time the secret is shown.
+	writeJSON(w, http.StatusOK, map[string]string{"url": req.URL, "secret": secret})
+	return nil
+}
+
 func (s *server) createPayment(w http.ResponseWriter, r *http.Request) error {
 	key := r.Header.Get("Idempotency-Key")
 	if err := checkKey(key); err != nil {
@@ -152,19 +187,24 @@ func (s *server) createPayment(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	// A retry gets the same payment as it is now. This header marks a retry.
+	writeResult(w, payment.Status, http.StatusPaymentRequired, replayed, payment)
+	return nil
+}
+
+// writeResult answers a request to create a payment or refund. A retry gets the
+// same one as it is now, and a header that marks it as a retry.
+func writeResult(w http.ResponseWriter, status payments.Status, failedCode int, replayed bool, body any) {
 	if replayed {
 		w.Header().Set("Idempotent-Replayed", "true")
 	}
-	status := http.StatusAccepted // pending: the caller should check back
-	switch payment.Status {
+	code := http.StatusAccepted // pending: the caller should check back
+	switch status {
 	case payments.StatusSucceeded:
-		status = http.StatusOK
+		code = http.StatusOK
 	case payments.StatusFailed:
-		status = http.StatusPaymentRequired
+		code = failedCode
 	}
-	writeJSON(w, status, payment)
-	return nil
+	writeJSON(w, code, body)
 }
 
 func (s *server) getPayment(w http.ResponseWriter, r *http.Request) error {
@@ -177,6 +217,48 @@ func (s *server) getPayment(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	writeJSON(w, http.StatusOK, payment)
+	return nil
+}
+
+func (s *server) createRefund(w http.ResponseWriter, r *http.Request) error {
+	paymentID, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	var req struct {
+		Amount int64  `json:"amount"` // paise
+		Reason string `json:"reason"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		return err
+	}
+	if err := checkText("reason", req.Reason); err != nil {
+		return err
+	}
+
+	refund, replayed, err := s.payments.CreateRefund(r.Context(), key,
+		payments.RefundRequest{PaymentID: paymentID, Amount: req.Amount, Reason: req.Reason})
+	if err != nil {
+		return err
+	}
+	writeResult(w, refund.Status, http.StatusConflict, replayed, refund)
+	return nil
+}
+
+func (s *server) getRefund(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r)
+	if err != nil {
+		return err
+	}
+	refund, err := s.payments.GetRefund(r.Context(), id)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, refund)
 	return nil
 }
 

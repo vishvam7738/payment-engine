@@ -8,29 +8,41 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/vishvam7738/payment-engine/internal/dbtest"
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
+	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
-// starter counts how often each payment was started. It fails while down is set.
+// starter counts how often each payment and refund was started. It fails while
+// down is set.
 type starter struct {
-	down    bool
-	started map[int64]int
+	mu                sync.Mutex
+	down              bool
+	payments, refunds map[int64]int
 }
 
-func (s *starter) Start(_ context.Context, id int64) error {
+func (s *starter) StartPayment(_ context.Context, id int64) error { return s.start(s.payments, id) }
+func (s *starter) StartRefund(_ context.Context, id int64) error  { return s.start(s.refunds, id) }
+
+func (s *starter) start(count map[int64]int, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.down {
 		return errors.New("temporal is down")
 	}
-	s.started[id]++
+	count[id]++
 	return nil
 }
 
 type fixture struct {
 	t                  *testing.T
+	pool               *pgxpool.Pool
 	ledger             *ledger.Ledger
 	service            *payments.Service
+	webhooks           *webhooks.Service
 	starter            *starter
 	customer, merchant int64
 }
@@ -38,8 +50,10 @@ type fixture struct {
 func setup(t *testing.T) *fixture {
 	t.Helper()
 	pool := dbtest.Pool(t, "payments")
-	f := &fixture{t: t, ledger: ledger.New(pool), starter: &starter{started: map[int64]int{}}}
-	f.service = payments.New(pool, f.ledger, f.starter, slog.New(slog.DiscardHandler))
+	log := slog.New(slog.DiscardHandler)
+	f := &fixture{t: t, pool: pool, ledger: ledger.New(pool), webhooks: webhooks.New(pool, log),
+		starter: &starter{payments: map[int64]int{}, refunds: map[int64]int{}}}
+	f.service = payments.New(pool, f.ledger, f.starter, log)
 	for id, balance := range map[*int64]int64{&f.customer: 1_000, &f.merchant: 0} {
 		account, err := f.ledger.OpenAccount(t.Context(), "test", balance)
 		if err != nil {
@@ -136,7 +150,7 @@ func TestMissedPaymentIsStartedLater(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := f.starter.started[p.ID]; got != 1 {
+	if got := f.starter.payments[p.ID]; got != 1 {
 		t.Errorf("payment was started %d times, want 1", got)
 	}
 }

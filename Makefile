@@ -1,4 +1,4 @@
-.PHONY: up down migrate run demo demo-crash psql proto test
+.PHONY: up down migrate run demo demo-crash demo-refunds psql proto test
 
 up: ## Start PostgreSQL and Temporal, and wait until they are ready
 	docker compose up -d --wait
@@ -17,6 +17,9 @@ demo: ## Send one payment 50 times (needs `make run` in another terminal)
 
 demo-crash: ## Kill the worker in the middle of 20 payments
 	./scripts/demo-crash.sh
+
+demo-refunds: ## Refund one payment 20 times at once (needs `make run` in another terminal)
+	./scripts/demo-refunds.sh
 
 psql: ## Open a database shell
 	docker compose exec postgres psql -U payment payment_engine

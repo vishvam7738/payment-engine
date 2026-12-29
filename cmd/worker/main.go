@@ -1,4 +1,5 @@
-// Command worker finishes payments. Run as many as you like.
+// Command worker finishes payments and refunds, and sends webhooks. Run as many
+// as you like.
 package main
 
 import (

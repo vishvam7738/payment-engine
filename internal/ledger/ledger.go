@@ -16,8 +16,9 @@ const MaxAmount = 10_000_000_000
 
 // Codes of the internal accounts. Customers and merchants have no code.
 const (
-	CodeClearing = "bank_clearing" // where money enters and leaves the system
-	CodeHeld     = "payments_held" // money waiting for the bank's answer
+	CodeClearing     = "bank_clearing" // where money enters and leaves the system
+	CodePaymentsHeld = "payments_held" // payments waiting for the bank's answer
+	CodeRefundsHeld  = "refunds_held"  // refunds waiting for the bank's answer
 )
 
 var (

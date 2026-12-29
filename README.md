@@ -9,13 +9,16 @@ Built with Go, PostgreSQL, Temporal and gRPC. Work in progress.
             hold money                 ask the bank
 Client ──► API ──► PostgreSQL    Temporal ──► Worker ──► Fake bank (gRPC)
             └────── start workflow ──┘            │
-                                                  └──► pay the merchant,
-                                                       or return the money
+                                                  ├──► pay the merchant,
+                                                  │    or return the money
+                                                  └──► tell the merchant
+                                                       (signed webhook)
 ```
 
 ## Run it
 
-Needs Go and Docker. Uses ports 5440, 7243, 8085, 8243 and 50061.
+Needs Go and Docker. Uses ports 5440, 7243, 8085, 8243 and 50061, and the demos
+also use 8086, 8087 and 50062.
 
 ```
 make up          # start PostgreSQL and Temporal
@@ -26,9 +29,10 @@ make run         # start the API, the worker and the fake bank
 Then, in another terminal:
 
 ```
-make demo        # send one payment 50 times and see it charged once
-make demo-crash  # kill the worker in the middle of 20 payments
-make test        # run every test
+make demo          # send one payment 50 times and see it charged once
+make demo-crash    # kill the worker in the middle of 20 payments
+make demo-refunds  # refund one payment 20 times at once, with the shop offline
+make test          # run every test
 ```
 
 See every payment's workflow at http://127.0.0.1:8243.
@@ -42,7 +46,10 @@ Amounts are whole paise: `49900` is ₹499.
 | `POST /v1/accounts` | Open an account: `name`, `opening_balance` |
 | `GET /v1/accounts/{id}` | Show an account and its balance |
 | `POST /v1/payments` | Pay: `customer_id`, `merchant_id`, `amount`, `description` |
-| `GET /v1/payments/{id}` | Show a payment |
+| `GET /v1/payments/{id}` | Show a payment, with `refunded_amount` |
+| `POST /v1/payments/{id}/refunds` | Refund all or part of it: `amount`, `reason` |
+| `GET /v1/refunds/{id}` | Show a refund |
+| `PUT /v1/accounts/{id}/webhook` | Set where to send a merchant's messages: `url`. Returns the signing secret once |
 
 ```
 curl -X POST http://127.0.0.1:8085/v1/payments \
@@ -53,16 +60,17 @@ curl -X POST http://127.0.0.1:8085/v1/payments \
 | Status | Meaning |
 |---|---|
 | 202 | Pending: the money is held and the bank is deciding |
-| 200 | Paid |
-| 402 | Failed: not enough money, or the bank said no |
-| 400 / 404 | Bad request / account or payment not found |
-| 422 | The key was already used for a different payment |
+| 200 | Paid, or refunded |
+| 402 | Payment failed: not enough money, or the bank said no |
+| 409 | Refund failed: more than is left, not paid yet, the merchant has too little money, or the bank said no |
+| 400 / 404 | Bad request / account, payment or refund not found |
+| 422 | The key was already used for a different request |
 | 500 / 503 | Unknown result: retry with the same key |
 
 There is no login yet, so the API only listens on this machine.
 
-A new payment is pending. To see the result, get the payment again, or send the
-same request with the same key.
+Payments and refunds need an `Idempotency-Key`. A new one is pending. To see the
+result, get it again, send the same request with the same key, or set a webhook.
 
 ## How a payment survives a crash
 
@@ -124,6 +132,68 @@ charged the customer anyway, the caller could be paid twice for one order.
 shared lock on both accounts, because the payment points at them. `FOR UPDATE`
 conflicts with that, so two payments between the same accounts could deadlock.
 
+## How refunds stay within the payment
+
+A refund works like a payment in the other direction: hold the merchant's money,
+ask the bank, then pay the customer or return the money. It uses the same workflow
+steps, so it survives a crash in the same way.
+
+The new problem is several refunds at once. If 20 requests each read "₹499 left",
+all 20 would be allowed. So each payment has a `refunded_amount`, and a refund:
+
+1. Locks the payment row, so refunds of one payment happen one at a time.
+2. Checks that the amount still fits.
+3. Holds the money and raises `refunded_amount`, in the same transaction.
+
+**Why count refunds that are still in progress?** The bank may approve them. If they
+did not count, a second refund could be allowed in the meantime. If the bank says
+no, the amount goes down again and can be refunded with a new key.
+
+**What if the code had a bug?** The database also refuses a `refunded_amount` above
+the payment.
+
+**Why is a refused refund saved?** For the same reason as a failed payment. The
+caller was told no, so a late retry with the same key must not refund anyway.
+
+## How merchants are told
+
+When a payment or refund ends, the merchant's server gets a message:
+
+```
+POST /webhooks
+Webhook-Id: evt_42
+Webhook-Timestamp: 1798550000
+Webhook-Signature: v1,K5oZfzN95Z9UVu1EsfQmfVNQhnkZ2pj9o9NDN/H/pI4=
+
+{"type":"refund.succeeded","timestamp":"...","data":{"id":7,"payment_id":3,"amount":10000,...}}
+```
+
+The types are `payment.succeeded`, `payment.failed`, `refund.succeeded` and
+`refund.failed`. Any 2xx answer means the message arrived. Otherwise it is sent
+again after about 1 second, then 2, 4 and so on up to an hour, for 3 days.
+
+**How does a crash not lose the message?** It is saved in the same database
+transaction as the result, and sent afterwards. Sending it first could announce a
+payment that was never saved. Saving first and then sending from memory could forget
+it. This is called the outbox pattern.
+
+**Can a message arrive twice?** Yes, if the merchant's answer got lost. `Webhook-Id`
+is the same every time, so the merchant can skip repeats. Messages can also arrive
+out of order.
+
+**How does the merchant know it is real?** Every message is signed with a secret that
+only the two sides know. The signature covers the ID, the time and the body, and
+messages older than 5 minutes are refused, so a recorded one cannot be used later. It
+follows [Standard Webhooks](https://www.standardwebhooks.com), which has ready-made
+libraries for checking it.
+
+**How do several workers share the messages?** Each takes one with
+`FOR UPDATE SKIP LOCKED` and moves its next attempt 30 seconds ahead. No lock is held
+while talking to the merchant, and if the worker dies, another one sends it after that.
+
+**Why not use Temporal here too?** A payment has several steps to remember. A message
+has one, so a table is enough.
+
 ## How a transfer works
 
 `Transfer` in `internal/ledger/ledger.go` does everything in one database
@@ -153,6 +223,10 @@ balance makes reads fast, and can always be checked against the entries.
 
 - Every payment locks the same held account for a moment, which will limit how many
   payments per second it can handle. Week 6 will measure this.
+- Webhooks can be sent to any address, including ones inside a private network. That
+  must be blocked before anyone else can use the API.
+- A merchant whose server hangs can keep all 8 senders busy for 15 seconds at a time,
+  which delays messages to others.
 - The fake bank keeps its records in the same PostgreSQL server, in its own schema.
   The engine never reads them. Only the tests and demos do, to compare the books.
 
@@ -161,6 +235,6 @@ balance makes reads fast, and can always be checked against the entries.
 - [x] Week 1: accounts and double-entry ledger
 - [x] Week 2: payment API with idempotency keys
 - [x] Week 3: fake bank and Temporal workflow
-- [ ] Week 4: refunds and signed webhooks
+- [x] Week 4: refunds and signed webhooks
 - [ ] Week 5: reconciliation and dashboards
 - [ ] Week 6: load test, docs and demo

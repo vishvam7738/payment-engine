@@ -17,6 +17,7 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
 	"github.com/vishvam7738/payment-engine/internal/process"
+	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
 // Only reachable from this machine: there is no login yet.
@@ -52,7 +53,7 @@ func run(log *slog.Logger) error {
 	addr := env.Or("ADDR", defaultAddr)
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           api.New(l, service, log),
+		Handler:           api.New(l, service, webhooks.New(pool, log), log),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,

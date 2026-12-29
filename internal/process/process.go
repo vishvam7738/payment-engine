@@ -1,5 +1,5 @@
-// Package process finishes payments with a Temporal workflow, which carries on
-// from where it stopped if the worker crashes.
+// Package process finishes payments and refunds with Temporal workflows, which
+// carry on from where they stopped if the worker crashes.
 package process
 
 import (
@@ -23,11 +23,28 @@ import (
 // bank client's own timeout.
 const stepTimeout = 5 * time.Second
 
-// PaymentWorkflow asks the bank, then moves the held money.
+// PaymentWorkflow finishes one payment.
+func PaymentWorkflow(ctx workflow.Context, paymentID int64) error {
+	var steps *Steps
+	return askThenMove(ctx, paymentID, steps.AskBank, steps.Settle, steps.Release)
+}
+
+// RefundWorkflow finishes one refund.
+func RefundWorkflow(ctx workflow.Context, refundID int64) error {
+	var steps *Steps
+	return askThenMove(ctx, refundID, steps.AskBankForRefund, steps.SettleRefund, steps.ReleaseRefund)
+}
+
+type (
+	askStep  = func(ctx context.Context, id int64) (bank.Result, error)
+	moveStep = func(ctx context.Context, id int64, bankTransferID string) error
+)
+
+// askThenMove asks the bank, then moves the held money.
 //
 // There is no limit on retries. If the bank is unreachable the result is
 // unknown, so giving up and returning the money could be wrong.
-func PaymentWorkflow(ctx workflow.Context, paymentID int64) error {
+func askThenMove(ctx workflow.Context, id int64, ask askStep, settle, release moveStep) error {
 	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: stepTimeout,
 		RetryPolicy: &temporal.RetryPolicy{
@@ -37,18 +54,18 @@ func PaymentWorkflow(ctx workflow.Context, paymentID int64) error {
 		},
 	})
 
-	var steps *Steps
 	var result bank.Result
-	if err := workflow.ExecuteActivity(ctx, steps.AskBank, paymentID).Get(ctx, &result); err != nil {
+	if err := workflow.ExecuteActivity(ctx, ask, id).Get(ctx, &result); err != nil {
 		return err
 	}
+	move := release
 	if result.Approved {
-		return workflow.ExecuteActivity(ctx, steps.Settle, paymentID, result.TransferID).Get(ctx, nil)
+		move = settle
 	}
-	return workflow.ExecuteActivity(ctx, steps.Release, paymentID, result.TransferID).Get(ctx, nil)
+	return workflow.ExecuteActivity(ctx, move, id, result.TransferID).Get(ctx, nil)
 }
 
-// Steps are the workflow's activities. A crash can make any of them run twice,
+// Steps are the workflows' activities. A crash can make any of them run twice,
 // so each one is safe to repeat.
 type Steps struct {
 	Payments *payments.Service
@@ -62,7 +79,20 @@ func (s *Steps) AskBank(ctx context.Context, paymentID int64) (bank.Result, erro
 	if err != nil {
 		return bank.Result{}, err
 	}
-	result, err := s.Bank.Transfer(ctx, fmt.Sprintf("payment-%d", p.ID), p.Amount)
+	return s.transfer(ctx, fmt.Sprintf("payment-%d", p.ID), p.Amount)
+}
+
+// AskBankForRefund is AskBank for a refund.
+func (s *Steps) AskBankForRefund(ctx context.Context, refundID int64) (bank.Result, error) {
+	r, err := s.Payments.GetRefund(ctx, refundID)
+	if err != nil {
+		return bank.Result{}, err
+	}
+	return s.transfer(ctx, fmt.Sprintf("refund-%d", r.ID), r.Amount)
+}
+
+func (s *Steps) transfer(ctx context.Context, reference string, amount int64) (bank.Result, error) {
+	result, err := s.Bank.Transfer(ctx, reference, amount)
 	if errors.Is(err, bank.ErrRejected) {
 		return bank.Result{}, stop(err)
 	}
@@ -77,6 +107,14 @@ func (s *Steps) Release(ctx context.Context, paymentID int64, bankTransferID str
 	return stopIfFinal(s.Payments.Release(ctx, paymentID, bankTransferID))
 }
 
+func (s *Steps) SettleRefund(ctx context.Context, refundID int64, bankTransferID string) error {
+	return stopIfFinal(s.Payments.SettleRefund(ctx, refundID, bankTransferID))
+}
+
+func (s *Steps) ReleaseRefund(ctx context.Context, refundID int64, bankTransferID string) error {
+	return stopIfFinal(s.Payments.ReleaseRefund(ctx, refundID, bankTransferID))
+}
+
 func stopIfFinal(err error) error {
 	if errors.Is(err, payments.ErrAlreadyFinished) {
 		return stop(err)
@@ -84,25 +122,33 @@ func stopIfFinal(err error) error {
 	return err
 }
 
-// stop fails the workflow at once. The payment stays pending with its money
-// held, so a person can look into it.
+// stop fails the workflow at once. The payment or refund stays pending with its
+// money held, so a person can look into it.
 func stop(err error) error {
 	return temporal.NewNonRetryableApplicationError(err.Error(), "NeedsAttention", err)
 }
 
-// Starter starts one workflow per payment.
+// Starter starts one workflow per payment and one per refund.
 type Starter struct {
 	Client client.Client
 	Queue  string
 }
 
-// Start does nothing if the payment's workflow was already started.
-func (s Starter) Start(ctx context.Context, paymentID int64) error {
+func (s Starter) StartPayment(ctx context.Context, id int64) error {
+	return s.start(ctx, PaymentWorkflow, fmt.Sprintf("%s-%d", s.Queue, id), id)
+}
+
+func (s Starter) StartRefund(ctx context.Context, id int64) error {
+	return s.start(ctx, RefundWorkflow, fmt.Sprintf("%s-refund-%d", s.Queue, id), id)
+}
+
+// start does nothing if a workflow with this ID was already started.
+func (s Starter) start(ctx context.Context, run func(workflow.Context, int64) error, workflowID string, id int64) error {
 	_, err := s.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID:                    fmt.Sprintf("%s-%d", s.Queue, paymentID),
+		ID:                    workflowID,
 		TaskQueue:             s.Queue,
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
-	}, PaymentWorkflow, paymentID)
+	}, run, id)
 	var started *serviceerror.WorkflowExecutionAlreadyStarted
 	if errors.As(err, &started) {
 		return nil

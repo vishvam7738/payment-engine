@@ -21,6 +21,7 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/dbtest"
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
+	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
 type client struct {
@@ -29,10 +30,11 @@ type client struct {
 	payments *payments.Service
 }
 
-// noStarter leaves payments pending, so each test decides what the bank says.
+// noStarter leaves everything pending, so each test decides what the bank says.
 type noStarter struct{}
 
-func (noStarter) Start(context.Context, int64) error { return nil }
+func (noStarter) StartPayment(context.Context, int64) error { return nil }
+func (noStarter) StartRefund(context.Context, int64) error  { return nil }
 
 func newClient(t *testing.T) *client {
 	t.Helper()
@@ -40,7 +42,7 @@ func newClient(t *testing.T) *client {
 	l := ledger.New(pool)
 	log := slog.New(slog.DiscardHandler)
 	service := payments.New(pool, l, noStarter{}, log)
-	server := httptest.NewServer(api.New(l, service, log))
+	server := httptest.NewServer(api.New(l, service, webhooks.New(pool, log), log))
 	t.Cleanup(server.Close)
 	return &client{url: server.URL, pool: pool, payments: service}
 }
@@ -327,6 +329,92 @@ func TestGetPayment(t *testing.T) {
 		}
 		if want == 200 && res.body != created.body {
 			t.Errorf("got %s, want %s", res.body, created.body)
+		}
+	}
+}
+
+func (c *client) refund(t *testing.T, key string, paymentID, amount int64) response {
+	t.Helper()
+	res, err := c.do(t.Context(), "POST", fmt.Sprintf("/v1/payments/%d/refunds", paymentID), key,
+		fmt.Sprintf(`{"amount":%d,"reason":"damaged"}`, amount))
+	if err != nil {
+		t.Errorf("refund: %v", err)
+	}
+	return res
+}
+
+func TestRefund(t *testing.T) {
+	c := newClient(t)
+	customer, merchant, key := c.open(t, 1_000), c.open(t, 0), newKey()
+	paid := c.pay(t, newKey(), customer, merchant, 400)
+	c.approve(t, paid)
+	paymentID := decode[payments.Payment](t, paid.body).ID
+
+	created := c.refund(t, key, paymentID, 300)
+	r := decode[payments.Refund](t, created.body)
+	if created.status != http.StatusAccepted || created.replayed || r.Amount != 300 ||
+		r.PaymentID != paymentID || r.Reason != "damaged" || r.Status != payments.StatusPending {
+		t.Fatalf("got %d %s, want a pending refund with 202", created.status, created.body)
+	}
+	if res := c.refund(t, key, paymentID, 300); res.body != created.body || !res.replayed {
+		t.Errorf("retry got %d %s, want the first response again", res.status, res.body)
+	}
+	if err := c.payments.SettleRefund(t.Context(), r.ID, "bank-test"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name, key         string
+		paymentID, amount int64
+		want              int
+		text              string
+	}{
+		{"retry after success", key, paymentID, 300, 200, `"succeeded"`},
+		{"same key, other amount", key, paymentID, 100, 422, "idempotency_key_reused"},
+		{"more than is left", newKey(), paymentID, 101, 409, payments.ReasonExceedsPayment},
+		{"what is left", newKey(), paymentID, 100, 202, `"pending"`},
+		{"zero", newKey(), paymentID, 0, 400, "invalid_request"},
+		{"negative", newKey(), paymentID, -5, 400, "invalid_request"},
+		{"no key", "", paymentID, 1, 400, "Idempotency-Key"},
+		{"unknown payment", newKey(), -1, 1, 404, "payment_not_found"},
+	} {
+		if res := c.refund(t, tt.key, tt.paymentID, tt.amount); res.status != tt.want || !strings.Contains(res.body, tt.text) {
+			t.Errorf("%s: got %d %s, want %d with %s", tt.name, res.status, res.body, tt.want, tt.text)
+		}
+	}
+	c.wantBalance(t, customer, 900)
+	c.wantBalance(t, merchant, 0)
+
+	for path, want := range map[string]string{
+		fmt.Sprintf("/v1/refunds/%d", r.ID):       `"succeeded"`,
+		fmt.Sprintf("/v1/payments/%d", paymentID): `"refunded_amount":400`,
+		"/v1/refunds/-1":                          "refund_not_found",
+	} {
+		if res, err := c.do(t.Context(), "GET", path, "", ""); err != nil || !strings.Contains(res.body, want) {
+			t.Errorf("GET %s: got %d %s, want %s", path, res.status, res.body, want)
+		}
+	}
+}
+
+func TestSetWebhook(t *testing.T) {
+	c := newClient(t)
+	merchant := c.open(t, 0)
+	for _, tt := range []struct {
+		account   int64
+		url, want string
+		status    int
+	}{
+		{merchant, "https://shop.example/hooks", `"secret":"whsec_`, 200},
+		{merchant, "", "url must be", 400},
+		{merchant, "shop.example/hooks", "url must be", 400},
+		{merchant, "ftp://shop.example", "url must be", 400},
+		{merchant, "https://", "url must be", 400},
+		{merchant, "https://shop.example/" + strings.Repeat("a", 500), "at most", 400},
+		{-1, "https://shop.example", "account_not_found", 404},
+	} {
+		res, err := c.do(t.Context(), "PUT", fmt.Sprintf("/v1/accounts/%d/webhook", tt.account), "", fmt.Sprintf(`{"url":%q}`, tt.url))
+		if err != nil || res.status != tt.status || !strings.Contains(res.body, tt.want) {
+			t.Errorf("%q: got %d %s, want %d with %s", tt.url, res.status, res.body, tt.status, tt.want)
 		}
 	}
 }

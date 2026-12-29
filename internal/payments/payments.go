@@ -1,4 +1,5 @@
-// Package payments charges customers exactly once per idempotency key.
+// Package payments charges and refunds customers exactly once per idempotency
+// key.
 package payments
 
 import (
@@ -12,14 +13,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
+// Status is used for payments and refunds.
 type Status string
 
 const (
 	StatusPending   Status = "pending"   // money is held, waiting for the bank
-	StatusSucceeded Status = "succeeded" // the merchant has the money
-	StatusFailed    Status = "failed"    // the customer has the money
+	StatusSucceeded Status = "succeeded" // the money was paid out
+	StatusFailed    Status = "failed"    // the money is back where it came from
 )
 
 const (
@@ -34,10 +37,10 @@ const (
 
 var (
 	ErrNotFound = errors.New("payment not found")
-	// ErrKeyReused means the key was already used for a different payment.
-	ErrKeyReused = errors.New("idempotency key was already used for a different payment")
-	// ErrAlreadyFinished means the payment already ended the other way.
-	ErrAlreadyFinished = errors.New("payment already finished with a different result")
+	// ErrKeyReused means the key was already used for something else.
+	ErrKeyReused = errors.New("idempotency key was already used for a different request")
+	// ErrAlreadyFinished means the payment or refund already ended the other way.
+	ErrAlreadyFinished = errors.New("already finished with a different result")
 )
 
 // Request is what the caller asks for. Two requests with the same key must be
@@ -54,14 +57,16 @@ type Payment struct {
 	Request
 	Status         Status    `json:"status"`
 	FailureReason  *string   `json:"failure_reason,omitempty"`
+	RefundedAmount int64     `json:"refunded_amount"` // includes refunds in progress
 	BankTransferID *string   `json:"bank_transfer_id,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-// Starter starts the background work that finishes a pending payment. Starting
-// the same payment twice must be harmless.
+// Starter starts the background work that finishes a pending payment or refund.
+// Starting the same one twice must be harmless.
 type Starter interface {
-	Start(ctx context.Context, paymentID int64) error
+	StartPayment(ctx context.Context, id int64) error
+	StartRefund(ctx context.Context, id int64) error
 }
 
 type Service struct {
@@ -75,12 +80,12 @@ func New(pool *pgxpool.Pool, l *ledger.Ledger, starter Starter, log *slog.Logger
 	return &Service{pool: pool, ledger: l, starter: starter, log: log}
 }
 
-const columns = `id, customer_id, merchant_id, amount, description, status, failure_reason, bank_transfer_id, created_at`
+const columns = `id, customer_id, merchant_id, amount, description, status, failure_reason, refunded_amount, bank_transfer_id, created_at`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	err := row.Scan(&p.ID, &p.CustomerID, &p.MerchantID, &p.Amount, &p.Description,
-		&p.Status, &p.FailureReason, &p.BankTransferID, &p.CreatedAt)
+		&p.Status, &p.FailureReason, &p.RefundedAmount, &p.BankTransferID, &p.CreatedAt)
 	return p, err
 }
 
@@ -131,90 +136,102 @@ func (s *Service) Create(ctx context.Context, key string, req Request) (p Paymen
 	}
 
 	if !replayed && p.Status == StatusPending {
-		// The payment is already saved, so a problem here must not fail the
-		// request. StartMissed will pick it up.
-		startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
-		defer cancel()
-		if err := s.start(startCtx, p.ID); err != nil {
-			s.log.Warn("payment will be started later", "payment", p.ID, "error", err)
-		}
+		s.startNow(ctx, s.paymentWork(), p.ID)
 	}
 	return p, replayed, nil
 }
 
-// StartMissed starts pending payments that Create saved but could not start,
-// because of a crash or because Temporal was down. It returns how many it
-// started. Payments newer than minAge are left for Create.
-func (s *Service) StartMissed(ctx context.Context, minAge time.Duration) (int, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id FROM payments
-		WHERE status = 'pending' AND workflow_started_at IS NULL AND created_at <= now() - $1::interval
-		ORDER BY created_at
-		LIMIT $2`, minAge, startBatchSize)
-	if err != nil {
-		return 0, fmt.Errorf("find missed payments: %w", err)
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-	if err != nil {
-		return 0, fmt.Errorf("find missed payments: %w", err)
-	}
-	for i, id := range ids {
-		if err := s.start(ctx, id); err != nil {
-			return i, fmt.Errorf("start payment %d: %w", id, err)
-		}
-	}
-	return len(ids), nil
+// work is a table whose pending rows are finished in the background.
+type work struct {
+	table string
+	start func(ctx context.Context, id int64) error
 }
 
-func (s *Service) start(ctx context.Context, id int64) error {
-	if err := s.starter.Start(ctx, id); err != nil {
+func (s *Service) paymentWork() work { return work{"payments", s.starter.StartPayment} }
+func (s *Service) refundWork() work  { return work{"refunds", s.starter.StartRefund} }
+
+// startNow starts a row that was just saved. A problem here must not fail the
+// request, because StartMissed will pick the row up.
+func (s *Service) startNow(ctx context.Context, w work, id int64) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+	defer cancel()
+	if err := s.start(ctx, w, id); err != nil {
+		s.log.Warn("will be started later", "table", w.table, "id", id, "error", err)
+	}
+}
+
+func (s *Service) start(ctx context.Context, w work, id int64) error {
+	if err := w.start(ctx, id); err != nil {
 		return err
 	}
 	// If we crash before this line, StartMissed starts it again. That is safe.
-	_, err := s.pool.Exec(ctx, `UPDATE payments SET workflow_started_at = now() WHERE id = $1`, id)
+	_, err := s.pool.Exec(ctx, `UPDATE `+w.table+` SET workflow_started_at = now() WHERE id = $1`, id)
 	return err
+}
+
+// StartMissed starts pending payments and refunds that were saved but could not
+// be started, because of a crash or because Temporal was down. It returns how
+// many it started. Ones newer than minAge are still being started by the API.
+func (s *Service) StartMissed(ctx context.Context, minAge time.Duration) (started int, err error) {
+	for _, w := range []work{s.paymentWork(), s.refundWork()} {
+		rows, err := s.pool.Query(ctx, `
+			SELECT id FROM `+w.table+`
+			WHERE status = 'pending' AND workflow_started_at IS NULL AND created_at <= now() - $1::interval
+			ORDER BY created_at
+			LIMIT $2`, minAge, startBatchSize)
+		if err != nil {
+			return started, fmt.Errorf("find missed %s: %w", w.table, err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil {
+			return started, fmt.Errorf("find missed %s: %w", w.table, err)
+		}
+		for _, id := range ids {
+			if err := s.start(ctx, w, id); err != nil {
+				return started, fmt.Errorf("start %s %d: %w", w.table, id, err)
+			}
+			started++
+		}
+	}
+	return started, nil
 }
 
 // Settle gives the held money to the merchant, because the bank approved.
 // Calling it again does nothing.
 func (s *Service) Settle(ctx context.Context, id int64, bankTransferID string) error {
-	return s.finish(ctx, id, StatusSucceeded, func(tx pgx.Tx, p Payment, heldID int64) error {
+	return s.finish(ctx, id, StatusSucceeded, func(tx pgx.Tx, p Payment, heldID int64) (Payment, error) {
 		transactionID, err := s.ledger.TransferTx(ctx, tx, heldID, p.MerchantID, p.Amount,
 			fmt.Sprintf("payment %d: paid", p.ID))
 		if err != nil {
-			return err
+			return Payment{}, err
 		}
-		_, err = tx.Exec(ctx, `
+		return scan(tx.QueryRow(ctx, `
 			UPDATE payments SET status = $2, ledger_transaction_id = $3, bank_transfer_id = $4
-			WHERE id = $1`, p.ID, StatusSucceeded, transactionID, bankTransferID)
-		return err
+			WHERE id = $1 RETURNING `+columns, p.ID, StatusSucceeded, transactionID, bankTransferID))
 	})
 }
 
 // Release gives the held money back to the customer, because the bank declined.
 // Calling it again does nothing.
 func (s *Service) Release(ctx context.Context, id int64, bankTransferID string) error {
-	return s.finish(ctx, id, StatusFailed, func(tx pgx.Tx, p Payment, heldID int64) error {
+	return s.finish(ctx, id, StatusFailed, func(tx pgx.Tx, p Payment, heldID int64) (Payment, error) {
 		transactionID, err := s.ledger.TransferTx(ctx, tx, heldID, p.CustomerID, p.Amount,
 			fmt.Sprintf("payment %d: returned", p.ID))
 		if err != nil {
-			return err
+			return Payment{}, err
 		}
-		_, err = tx.Exec(ctx, `
+		return scan(tx.QueryRow(ctx, `
 			UPDATE payments SET status = $2, failure_reason = $3, release_transaction_id = $4, bank_transfer_id = $5
-			WHERE id = $1`, p.ID, StatusFailed, ReasonBankDeclined, transactionID, bankTransferID)
-		return err
+			WHERE id = $1 RETURNING `+columns, p.ID, StatusFailed, ReasonBankDeclined, transactionID, bankTransferID))
 	})
 }
 
 // finish locks a pending payment and runs move, which moves the held money and
 // saves the result. If an earlier attempt already did that, it does nothing.
-func (s *Service) finish(ctx context.Context, id int64, want Status, move func(tx pgx.Tx, p Payment, heldID int64) error) error {
+func (s *Service) finish(ctx context.Context, id int64, want Status,
+	move func(tx pgx.Tx, p Payment, heldID int64) (Payment, error)) error {
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		p, err := scan(tx.QueryRow(ctx, `SELECT `+columns+` FROM payments WHERE id = $1 FOR NO KEY UPDATE`, id))
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
+		p, err := lock(ctx, tx, id)
 		if err != nil {
 			return err
 		}
@@ -224,16 +241,37 @@ func (s *Service) finish(ctx context.Context, id int64, want Status, move func(t
 		if p.Status != StatusPending {
 			return ErrAlreadyFinished
 		}
-		heldID, err := ledger.InternalAccount(ctx, tx, ledger.CodeHeld)
+		heldID, err := ledger.InternalAccount(ctx, tx, ledger.CodePaymentsHeld)
 		if err != nil {
 			return err
 		}
-		return move(tx, p, heldID)
+		if p, err = move(tx, p, heldID); err != nil {
+			return err
+		}
+		return tellMerchant(ctx, tx, p)
 	})
 	if err != nil {
 		return fmt.Errorf("finish payment %d as %s: %w", id, want, err)
 	}
 	return nil
+}
+
+// lock returns the payment and stops other changes to it, and to its refunds,
+// until the database transaction ends.
+func lock(ctx context.Context, tx pgx.Tx, id int64) (Payment, error) {
+	p, err := scan(tx.QueryRow(ctx, `SELECT `+columns+` FROM payments WHERE id = $1 FOR NO KEY UPDATE`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Payment{}, ErrNotFound
+	}
+	if err != nil {
+		return Payment{}, fmt.Errorf("lock payment: %w", err)
+	}
+	return p, nil
+}
+
+// tellMerchant saves a message such as "payment.succeeded" to be sent later.
+func tellMerchant(ctx context.Context, tx pgx.Tx, p Payment) error {
+	return webhooks.Enqueue(ctx, tx, p.MerchantID, "payment."+string(p.Status), p)
 }
 
 // Get returns one payment.
@@ -277,7 +315,7 @@ func findByKey(ctx context.Context, tx pgx.Tx, key string, req Request) (Payment
 // hold moves the customer's money to the held account, so it cannot be spent
 // twice while the bank decides. Without enough money, the payment fails.
 func (s *Service) hold(ctx context.Context, tx pgx.Tx, p Payment) (Payment, error) {
-	heldID, err := ledger.InternalAccount(ctx, tx, ledger.CodeHeld)
+	heldID, err := ledger.InternalAccount(ctx, tx, ledger.CodePaymentsHeld)
 	if err != nil {
 		return Payment{}, err
 	}
@@ -300,6 +338,9 @@ func (s *Service) hold(ctx context.Context, tx pgx.Tx, p Payment) (Payment, erro
 	p, err = scan(row)
 	if err != nil {
 		return Payment{}, fmt.Errorf("save payment: %w", err)
+	}
+	if p.Status == StatusFailed {
+		return p, tellMerchant(ctx, tx, p)
 	}
 	return p, nil
 }

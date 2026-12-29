@@ -3,10 +3,14 @@ package process_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
 	"github.com/vishvam7738/payment-engine/internal/process"
+	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
 const runAsWorker = "TEST_RUN_AS_WORKER"
@@ -139,11 +144,18 @@ func (s *system) bankTransfers() int64 {
 		WHERE p.customer_id = $1`)
 }
 
+func (s *system) pendingRefunds() int64 {
+	return s.count(`
+		SELECT count(*) FROM refunds r JOIN payments p ON p.id = r.payment_id
+		WHERE p.customer_id = $1 AND r.status = 'pending'`)
+}
+
 func (s *system) waitUntil(what string, limit time.Duration, done func() bool) {
 	s.t.Helper()
 	for deadline := time.Now().Add(limit); !done(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			s.t.Fatalf("gave up waiting until %s: %d payments still pending", what, s.pending())
+			s.t.Fatalf("gave up waiting until %s: %d payments and %d refunds still pending",
+				what, s.pending(), s.pendingRefunds())
 		}
 	}
 }
@@ -222,12 +234,12 @@ func TestStartingTwiceIsHarmless(t *testing.T) {
 
 	s.pay(1) // starts it once
 	id := s.count(`SELECT id FROM payments WHERE customer_id = $1`)
-	if err := starter.Start(t.Context(), id); err != nil {
+	if err := starter.StartPayment(t.Context(), id); err != nil {
 		t.Errorf("start while running: %v", err)
 	}
 	s.startWorker()
 	s.waitUntil("the payment is finished", 20*time.Second, func() bool { return s.pending() == 0 })
-	if err := starter.Start(t.Context(), id); err != nil {
+	if err := starter.StartPayment(t.Context(), id); err != nil {
 		t.Errorf("start after finishing: %v", err)
 	}
 	s.checkBooks(1)
@@ -249,4 +261,120 @@ func TestBankOutage(t *testing.T) {
 	s.startBank(s.cfg.BankAddr, bank.Chaos{})
 	s.waitUntil("every payment is finished", 30*time.Second, func() bool { return s.pending() == 0 })
 	s.checkBooks(10)
+}
+
+// Refunds survive a killed worker in the same way as payments.
+func TestKilledWorkerDuringRefunds(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t, bank.Chaos{})
+	kill := s.startWorker()
+	s.pay(1)
+	s.waitUntil("the payment is finished", 20*time.Second, func() bool { return s.pending() == 0 })
+	paymentID := s.count(`SELECT id FROM payments WHERE customer_id = $1`)
+
+	// From now on the bank is slow and sometimes says no.
+	s.bank.Stop()
+	s.startBank(s.cfg.BankAddr, bank.Chaos{MaxDelay: 1500 * time.Millisecond, DeclineRate: 0.3})
+	for i := range 30 {
+		if _, _, err := s.service.CreateRefund(t.Context(), fmt.Sprintf("%s-%d", s.cfg.Queue, i),
+			payments.RefundRequest{PaymentID: paymentID, Amount: 3}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decided := func(status string) int64 {
+		return s.count(`
+			SELECT count(*) FROM refunds r
+			JOIN payments p ON p.id = r.payment_id
+			JOIN bank.transfers b ON b.reference = 'refund-' || r.id
+			WHERE p.customer_id = $1 AND ` + status)
+	}
+	s.waitUntil("the bank has some refunds", 20*time.Second, func() bool { return decided("true") >= 5 })
+	kill()
+	time.Sleep(1600 * time.Millisecond)
+	unheard := decided("r.status = 'pending'")
+	t.Logf("after the kill: %d refunds pending, %d of them already decided by the bank", s.pendingRefunds(), unheard)
+	if unheard == 0 {
+		t.Fatal("the kill did not interrupt any refund, so this test proves nothing")
+	}
+
+	s.startWorker()
+	s.waitUntil("every refund is finished", 40*time.Second, func() bool { return s.pendingRefunds() == 0 })
+	if got := decided("b.approved <> (r.status = 'succeeded') OR b.amount <> r.amount"); got != 0 {
+		t.Errorf("%d refunds disagree with the bank", got)
+	}
+	if got := decided("true"); got != 30 {
+		t.Errorf("bank has %d refunds, want 30", got)
+	}
+	refunded := decided("b.approved") * 3
+	if got := s.count(`SELECT refunded_amount FROM payments WHERE customer_id = $1`); got != refunded {
+		t.Errorf("payment says %d was refunded, want %d", got, refunded)
+	}
+	if got := s.count(`SELECT balance FROM accounts WHERE id = $1`); got != startBalance-100+refunded {
+		t.Errorf("customer has %d, want %d", got, startBalance-100+refunded)
+	}
+}
+
+// The worker is killed after the merchant got the message but before it could
+// save that. Another worker must send the same message again.
+//
+// This test is not parallel, because workers of other tests would take the
+// message.
+func TestWebhookSurvivesKilledWorker(t *testing.T) {
+	s := newSystem(t, bank.Chaos{})
+	var secret string
+	var attempts atomic.Int32
+	ids, hang := make(chan string, 10), make(chan struct{})
+	shop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if err := webhooks.Verify(secret, r.Header, body, time.Now()); err != nil {
+			t.Error(err)
+		}
+		ids <- r.Header.Get("Webhook-Id")
+		if attempts.Add(1) == 1 {
+			<-hang
+		}
+	}))
+	defer shop.Close()
+	defer close(hang)
+	secret, err := webhooks.New(s.pool, slog.New(slog.DiscardHandler)).Set(t.Context(), s.merchant, shop.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	receive := func() string {
+		t.Helper()
+		select {
+		case id := <-ids:
+			return id
+		case <-time.After(20 * time.Second):
+			t.Fatal("no message arrived")
+			return ""
+		}
+	}
+	kill := s.startWorker()
+	s.pay(1)
+	first := receive()
+	kill()
+
+	events := func(condition string) int64 {
+		var n int64
+		if err := s.pool.QueryRow(t.Context(),
+			`SELECT count(*) FROM webhook_events WHERE account_id = $1 AND `+condition, s.merchant).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if events("delivered_at IS NULL AND next_attempt_at > now() + interval '15 seconds'") != 1 {
+		t.Error("the killed worker's message is not waiting to be sent again")
+	}
+	// Do not wait for the killed worker's claim to run out.
+	if _, err := s.pool.Exec(t.Context(),
+		`UPDATE webhook_events SET next_attempt_at = now() WHERE account_id = $1`, s.merchant); err != nil {
+		t.Fatal(err)
+	}
+	s.startWorker()
+	if second := receive(); second != first {
+		t.Errorf("sent again as %s, want %s", second, first)
+	}
+	s.waitUntil("the message is marked as delivered", 5*time.Second, func() bool { return events("delivered_at IS NOT NULL") == 1 })
 }
