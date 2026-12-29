@@ -11,12 +11,28 @@ services:
       - "127.0.0.1:5440:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U payment -d payment_engine"]
       interval: 2s
       timeout: 3s
       retries: 20
 
+  # Development server: one process that keeps its data in a file.
+  temporal:
+    image: temporalio/temporal:1.11.0
+    command: server start-dev --ip 0.0.0.0 --db-filename /data/temporal.db --log-level warn
+    user: root # the data volume belongs to root
+    ports:
+      - "127.0.0.1:7243:7233"
+      - "127.0.0.1:8243:8233" # web page
+    volumes:
+      - temporaldata:/data
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "cluster", "health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
 volumes:
   pgdata:
+  temporaldata:

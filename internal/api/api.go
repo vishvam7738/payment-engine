@@ -152,13 +152,15 @@ func (s *server) createPayment(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	// A retry gets the same status and body as the first request. Only this
-	// header tells them apart.
+	// A retry gets the same payment as it is now. This header marks a retry.
 	if replayed {
 		w.Header().Set("Idempotent-Replayed", "true")
 	}
-	status := http.StatusCreated
-	if payment.Status == payments.StatusFailed {
+	status := http.StatusAccepted // pending: the caller should check back
+	switch payment.Status {
+	case payments.StatusSucceeded:
+		status = http.StatusOK
+	case payments.StatusFailed:
 		status = http.StatusPaymentRequired
 	}
 	writeJSON(w, status, payment)

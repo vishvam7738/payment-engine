@@ -14,7 +14,7 @@ import (
 
 func newLedger(t *testing.T) (*ledger.Ledger, *pgxpool.Pool) {
 	t.Helper()
-	pool := dbtest.Pool(t)
+	pool := dbtest.Pool(t, "ledger")
 	return ledger.New(pool), pool
 }
 

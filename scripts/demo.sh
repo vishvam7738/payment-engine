@@ -21,4 +21,13 @@ seq 50 | xargs -P 25 -I{} sh -c \
   'curl -sS -o /dev/null -w "%{http_code} replayed=%header{idempotent-replayed}\n" -X POST "$url/v1/payments" -H "Idempotency-Key: $key" -d "$body"' \
   | sort | uniq -c
 
+echo "Held:   customer has $(balance "$customer") paise, merchant has $(balance "$merchant")"
+echo "Waiting for the bank..."
+for _ in $(seq 60); do
+  # Asking again with the same key is safe, and shows the latest status.
+  payment=$(curl -sS -X POST "$url/v1/payments" -H "Idempotency-Key: $key" -d "$body")
+  [[ $payment == *'"status":"pending"'* ]] || break
+  sleep 0.5
+done
+echo "$payment"
 echo "After:  customer has $(balance "$customer") paise, merchant has $(balance "$merchant")"

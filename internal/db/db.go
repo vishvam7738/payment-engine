@@ -6,10 +6,11 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"os"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/vishvam7738/payment-engine/internal/env"
 )
 
 const defaultURL = "postgres://payment:payment@localhost:5440/payment_engine?sslmode=disable"
@@ -22,10 +23,7 @@ var migrations embed.FS
 
 // URL returns DATABASE_URL, or the local development database if it is not set.
 func URL() string {
-	if url := os.Getenv("DATABASE_URL"); url != "" {
-		return url
-	}
-	return defaultURL
+	return env.Or("DATABASE_URL", defaultURL)
 }
 
 func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {

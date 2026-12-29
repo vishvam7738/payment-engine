@@ -1,0 +1,104 @@
+package process
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"go.temporal.io/sdk/client"
+	sdklog "go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/worker"
+
+	"github.com/vishvam7738/payment-engine/internal/bank"
+	"github.com/vishvam7738/payment-engine/internal/db"
+	"github.com/vishvam7738/payment-engine/internal/env"
+	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/payments"
+)
+
+const (
+	bankTimeout   = 2 * time.Second
+	sweepInterval = 2 * time.Second
+	sweepMinAge   = 5 * time.Second // younger payments are still being started by the API
+	stopTimeout   = 10 * time.Second
+)
+
+// Config says where the other services are.
+type Config struct {
+	DatabaseURL  string
+	TemporalAddr string
+	BankAddr     string
+	Queue        string // workers and the API must use the same one
+}
+
+// ConfigFromEnv returns the settings for local development, unless environment
+// variables change them.
+func ConfigFromEnv() Config {
+	return Config{
+		DatabaseURL:  db.URL(),
+		TemporalAddr: env.Or("TEMPORAL_ADDR", "127.0.0.1:7243"),
+		BankAddr:     env.Or("BANK_ADDR", "127.0.0.1:50061"),
+		Queue:        env.Or("TASK_QUEUE", "payments"),
+	}
+}
+
+// NewTemporalClient connects when first used, so the API can accept payments
+// even while Temporal is down.
+func NewTemporalClient(cfg Config, log *slog.Logger) (client.Client, error) {
+	c, err := client.NewLazyClient(client.Options{
+		HostPort: cfg.TemporalAddr,
+		Logger:   sdklog.NewStructuredLogger(log),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("temporal client: %w", err)
+	}
+	return c, nil
+}
+
+// RunWorker processes payments until ctx ends.
+func RunWorker(ctx context.Context, cfg Config, log *slog.Logger) error {
+	pool, err := db.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	temporalClient, err := NewTemporalClient(cfg, log)
+	if err != nil {
+		return err
+	}
+	defer temporalClient.Close()
+	bankClient, err := bank.NewClient(cfg.BankAddr, bankTimeout)
+	if err != nil {
+		return err
+	}
+	defer bankClient.Close()
+
+	service := payments.New(pool, ledger.New(pool), Starter{temporalClient, cfg.Queue}, log)
+	w := worker.New(temporalClient, cfg.Queue, worker.Options{WorkerStopTimeout: stopTimeout})
+	w.RegisterWorkflow(PaymentWorkflow)
+	w.RegisterActivity(&Steps{Payments: service, Bank: bankClient})
+	if err := w.Start(); err != nil {
+		return fmt.Errorf("start worker (did you run `make up`?): %w", err)
+	}
+	defer w.Stop()
+	log.Info("worker started", "queue", cfg.Queue)
+
+	ticker := time.NewTicker(sweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info("worker stopping")
+			return nil
+		case <-ticker.C:
+			started, err := service.StartMissed(ctx, sweepMinAge)
+			if err != nil && ctx.Err() == nil {
+				log.Error("start missed payments", "error", err)
+			}
+			if started > 0 {
+				log.Info("started missed payments", "count", started)
+			}
+		}
+	}
+}

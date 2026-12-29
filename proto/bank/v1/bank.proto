@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package bank.v1;
+
+option go_package = "github.com/vishvam7738/payment-engine/internal/bank/bankpb";
+
+// Bank stands in for a real bank, which is slow and sometimes fails.
+service Bank {
+  // Transfer moves money between two people's bank accounts.
+  //
+  // Sending the same reference again returns the first result and moves no
+  // money. If a call fails or times out the result is UNKNOWN, not failed: the
+  // money may have moved. Call again with the same reference to find out.
+  rpc Transfer(TransferRequest) returns (TransferResponse);
+}
+
+message TransferRequest {
+  string reference = 1; // chosen by the caller, unique per transfer
+  int64 amount = 2;     // paise
+}
+
+message TransferResponse {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_APPROVED = 1;
+    STATUS_DECLINED = 2;
+  }
+  string transfer_id = 1;
+  Status status = 2;
+}

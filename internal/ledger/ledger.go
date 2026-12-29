@@ -14,8 +14,11 @@ import (
 // MaxAmount is the most one transfer can move: 10 crore rupees, in paise.
 const MaxAmount = 10_000_000_000
 
-// clearingCode marks the internal account where money enters and leaves.
-const clearingCode = "bank_clearing"
+// Codes of the internal accounts. Customers and merchants have no code.
+const (
+	CodeClearing = "bank_clearing" // where money enters and leaves the system
+	CodeHeld     = "payments_held" // money waiting for the bank's answer
+)
 
 var (
 	ErrInvalidAmount     = fmt.Errorf("amount must be between 1 and %d paise", MaxAmount)
@@ -63,12 +66,11 @@ func (l *Ledger) OpenAccount(ctx context.Context, name string, openingBalance in
 		if openingBalance == 0 {
 			return nil
 		}
-		var clearingID int64
-		if err := tx.QueryRow(ctx,
-			`SELECT id FROM accounts WHERE code = $1`, clearingCode).Scan(&clearingID); err != nil {
-			return fmt.Errorf("find clearing account: %w", err)
+		clearingID, err := InternalAccount(ctx, tx, CodeClearing)
+		if err != nil {
+			return err
 		}
-		_, err := l.TransferTx(ctx, tx, clearingID, account.ID, openingBalance, "opening balance")
+		_, err = l.TransferTx(ctx, tx, clearingID, account.ID, openingBalance, "opening balance")
 		return err
 	})
 	if err != nil {
@@ -89,6 +91,15 @@ func (l *Ledger) Account(ctx context.Context, id int64) (Account, error) {
 		return Account{}, fmt.Errorf("read account: %w", err)
 	}
 	return account, nil
+}
+
+// InternalAccount returns the ID of the internal account with the given code.
+func InternalAccount(ctx context.Context, tx pgx.Tx, code string) (int64, error) {
+	var id int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM accounts WHERE code = $1`, code).Scan(&id); err != nil {
+		return 0, fmt.Errorf("find internal account %s: %w", code, err)
+	}
+	return id, nil
 }
 
 // Transfer moves amount paise from one account to another and returns the

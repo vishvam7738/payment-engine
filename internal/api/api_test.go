@@ -24,17 +24,37 @@ import (
 )
 
 type client struct {
-	url  string
-	pool *pgxpool.Pool
+	url      string
+	pool     *pgxpool.Pool
+	payments *payments.Service
 }
+
+// noStarter leaves payments pending, so each test decides what the bank says.
+type noStarter struct{}
+
+func (noStarter) Start(context.Context, int64) error { return nil }
 
 func newClient(t *testing.T) *client {
 	t.Helper()
-	pool := dbtest.Pool(t)
+	pool := dbtest.Pool(t, "api")
 	l := ledger.New(pool)
-	server := httptest.NewServer(api.New(l, payments.New(pool, l), slog.New(slog.DiscardHandler)))
+	log := slog.New(slog.DiscardHandler)
+	service := payments.New(pool, l, noStarter{}, log)
+	server := httptest.NewServer(api.New(l, service, log))
 	t.Cleanup(server.Close)
-	return &client{url: server.URL, pool: pool}
+	return &client{url: server.URL, pool: pool, payments: service}
+}
+
+// approve finishes the payment in the response as if the bank had said yes.
+func (c *client) approve(t *testing.T, res response) {
+	t.Helper()
+	if res.status != http.StatusAccepted {
+		t.Errorf("got %d %s, want a pending payment with 202", res.status, res.body)
+		return
+	}
+	if err := c.payments.Settle(t.Context(), decode[payments.Payment](t, res.body).ID, "bank-test"); err != nil {
+		t.Error(err)
+	}
 }
 
 type response struct {
@@ -97,7 +117,7 @@ func decode[T any](t *testing.T, body string) T {
 	t.Helper()
 	var v T
 	if err := json.NewDecoder(bytes.NewBufferString(body)).Decode(&v); err != nil {
-		t.Fatalf("decode %q: %v", body, err)
+		t.Errorf("decode %q: %v", body, err)
 	}
 	return v
 }
@@ -123,8 +143,8 @@ func TestSameRequest50TimesChargesOnce(t *testing.T) {
 
 	firsts := 0
 	for _, r := range responses {
-		if r.status != http.StatusCreated || r.body != responses[0].body {
-			t.Fatalf("got %d %s, want the same 201 response every time", r.status, r.body)
+		if r.status != http.StatusAccepted || r.body != responses[0].body {
+			t.Fatalf("got %d %s, want the same 202 response every time", r.status, r.body)
 		}
 		if !r.replayed {
 			firsts++
@@ -134,7 +154,14 @@ func TestSameRequest50TimesChargesOnce(t *testing.T) {
 		t.Errorf("%d responses were first-time charges, want 1", firsts)
 	}
 	c.wantBalance(t, customer, 50_100)
+	c.wantBalance(t, merchant, 0)
+	c.approve(t, responses[0])
 	c.wantBalance(t, merchant, 49_900)
+
+	if res := c.pay(t, key, customer, merchant, 49_900); res.status != http.StatusOK || !res.replayed {
+		t.Errorf("retry after success got %d %s, want 200", res.status, res.body)
+	}
+	c.wantBalance(t, customer, 50_100)
 }
 
 func TestKeyCannotBeReusedForDifferentPayment(t *testing.T) {
@@ -167,15 +194,15 @@ func TestFailedPaymentStaysFailed(t *testing.T) {
 		t.Fatalf("got %d %s, want a failed payment with 402", first.status, first.body)
 	}
 
-	c.pay(t, newKey(), rich, customer, 1_000)
+	c.approve(t, c.pay(t, newKey(), rich, customer, 1_000))
 	retry := c.pay(t, key, customer, merchant, 100)
 	if retry.status != first.status || retry.body != first.body || !retry.replayed {
 		t.Errorf("retry got %d %s, want the first response again", retry.status, retry.body)
 	}
 	c.wantBalance(t, customer, 1_050)
 
-	if res := c.pay(t, newKey(), customer, merchant, 100); res.status != http.StatusCreated {
-		t.Errorf("new key got %d %s, want 201", res.status, res.body)
+	if res := c.pay(t, newKey(), customer, merchant, 100); res.status != http.StatusAccepted {
+		t.Errorf("new key got %d %s, want 202", res.status, res.body)
 	}
 }
 
@@ -203,12 +230,11 @@ func TestRetryAfterTimeoutChargesOnce(t *testing.T) {
 	}
 
 	for range 2 {
-		if res := c.pay(t, key, customer, merchant, 400); res.status != http.StatusCreated {
-			t.Fatalf("retry got %d %s, want 201", res.status, res.body)
+		if res := c.pay(t, key, customer, merchant, 400); res.status != http.StatusAccepted {
+			t.Fatalf("retry got %d %s, want 202", res.status, res.body)
 		}
 	}
 	c.wantBalance(t, customer, 600)
-	c.wantBalance(t, merchant, 400)
 }
 
 // Different payments between the same two accounts, in both directions.
@@ -228,9 +254,7 @@ func TestParallelPaymentsDoNotDeadlock(t *testing.T) {
 				if i%2 == 1 {
 					from, to = b, a
 				}
-				if res := c.pay(t, newKey(), from, to, 10); res.status != http.StatusCreated {
-					t.Errorf("got %d %s, want 201", res.status, res.body)
-				}
+				c.approve(t, c.pay(t, newKey(), from, to, 10))
 			}
 		})
 	}

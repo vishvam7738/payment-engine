@@ -13,15 +13,17 @@ import (
 
 	"github.com/vishvam7738/payment-engine/internal/api"
 	"github.com/vishvam7738/payment-engine/internal/db"
+	"github.com/vishvam7738/payment-engine/internal/env"
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
+	"github.com/vishvam7738/payment-engine/internal/process"
 )
 
 // Only reachable from this machine: there is no login yet.
 const defaultAddr = "127.0.0.1:8085"
 
 func main() {
-	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("app", "api")
 	if err := run(log); err != nil {
 		log.Error("api stopped", "error", err)
 		os.Exit(1)
@@ -38,14 +40,19 @@ func run(log *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	addr := os.Getenv("ADDR")
-	if addr == "" {
-		addr = defaultAddr
+	cfg := process.ConfigFromEnv()
+	temporalClient, err := process.NewTemporalClient(cfg, log)
+	if err != nil {
+		return err
 	}
+	defer temporalClient.Close()
+
 	l := ledger.New(pool)
+	service := payments.New(pool, l, process.Starter{Client: temporalClient, Queue: cfg.Queue}, log)
+	addr := env.Or("ADDR", defaultAddr)
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           api.New(l, payments.New(pool, l), log),
+		Handler:           api.New(l, service, log),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      30 * time.Second,
