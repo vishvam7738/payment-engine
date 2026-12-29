@@ -1,34 +1,40 @@
-.PHONY: up down migrate run dashboards reconcile demo demo-crash demo-refunds demo-reconcile psql proto test
+.PHONY: start stop up migrate run reconcile demo demo-crash demo-refunds demo-reconcile load psql proto test
 
-up: ## Start PostgreSQL and Temporal, and wait until they are ready
+start: ## Run everything in Docker (needs only Docker)
+	docker compose --profile app up -d --build --wait
+	@echo "API         http://127.0.0.1:8085"
+	@echo "Dashboard   http://127.0.0.1:3005"
+	@echo "Workflows   http://127.0.0.1:8243"
+
+stop: ## Stop everything (data is kept)
+	docker compose --profile app down
+
+up: ## Start only PostgreSQL and Temporal, to work on the code
 	docker compose up -d --wait
-
-down: ## Stop them (data is kept)
-	docker compose --profile dashboards down
 
 migrate: ## Apply database migrations
 	go run ./cmd/migrate
 
-run: ## Start the API, the worker and the fake bank
+run: ## Start the API, the worker and the fake bank outside Docker
 	./scripts/run.sh
 
-dashboards: ## Start Prometheus and Grafana, then open http://127.0.0.1:3005
-	docker compose --profile dashboards up -d --wait
+reconcile: ## Compare our books with the bank's now (needs `make start`)
+	docker compose exec worker reconcile
 
-reconcile: ## Compare our books with the bank's now (needs `make run` in another terminal)
-	go run ./cmd/reconcile
-
-demo: ## Send one payment 50 times (needs `make run` in another terminal)
+demo: ## Send one payment 50 times (needs `make start`)
 	./scripts/demo.sh
 
 demo-crash: ## Kill the worker in the middle of 20 payments
 	./scripts/demo-crash.sh
 
-demo-refunds: ## Refund one payment 20 times at once (needs `make run` in another terminal)
+demo-refunds: ## Refund one payment 20 times at once, with the shop offline
 	./scripts/demo-refunds.sh
 
-demo-reconcile: ## Plant mistakes in both books and find them (needs `make run`)
+demo-reconcile: ## Plant mistakes in both books and find them
 	./scripts/demo-reconcile.sh
+
+load: ## Send 300 payments a second and measure them (needs `make start`)
+	./scripts/load.sh
 
 psql: ## Open a database shell
 	docker compose exec postgres psql -U payment payment_engine

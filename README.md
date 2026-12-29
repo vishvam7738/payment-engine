@@ -5,47 +5,74 @@
 A Go service that moves fake money between accounts without losing it or
 charging twice, even when a server is killed in the middle of a payment.
 
-Every push runs all the tests, including the ones that kill the worker. Click the
-badge and open the latest run to see the crash demo's output.
+On one laptop it handles 300 payments a second. It accepts 99% within 25 ms and finishes
+half within 0.6 seconds, although the fake bank fails 3 in 10 calls on purpose. Every one
+matches the bank's records afterwards. [How that was measured](#how-fast-it-is)
 
-Built with Go, PostgreSQL, Temporal, gRPC, Prometheus and Grafana. Work in progress.
+Built with Go, PostgreSQL, Temporal, gRPC, Prometheus and Grafana.
+
+## What happens when a server is killed
+
+`make demo-crash` sends 20 payments, then kills the worker with `kill -9`:
 
 ```
-            hold money                 ask the bank
-Client ──► API ──► PostgreSQL    Temporal ──► Worker ──► Fake bank (gRPC)
-            └────── start workflow ──┘            │
-                                                  ├──► pay the merchant,
-                                                  │    or return the money
-                                                  └──► tell the merchant
-                                                       (signed webhook)
+Killing the worker (kill -9)
+  3 failed
+  15 pending
+  2 succeeded
+  14 of the pending ones were already decided by the bank, and nobody heard the answer
+Starting a new worker
+  7 failed
+  13 succeeded
+Checking the books against the bank
+  bank approved 13, we paid out 13
+  customer 870000 + merchant 130000 = 1000000 paise (started with 1000000)
+Compared 20 bank transfers. Mismatches: 0. Resolved since the last run: 0.
+```
+
+Every push runs this demo and all the tests, several of which kill the worker too.
+Click the badge and open the latest run to see the output.
+
+```
+             hold the money
+Client ──► API ──► PostgreSQL ──► Worker ──► Fake bank (gRPC)
+                                  │    │
+                  Temporal ◄──────┘    ├──► pay the merchant, or return the money
+          remembers what is done       └──► tell the merchant (signed webhook)
 
 Once a day: compare every payment with the bank's own statement
 ```
 
 ## Run it
 
-Needs Go and Docker. Uses ports 5440, 7243, 8085, 8088, 8243 and 50061. The
-demos also use 8086, 8087 and 50062, and the dashboards 3005 and 9095.
+Needs only Docker:
 
 ```
-make up          # start PostgreSQL and Temporal
-make migrate     # create the tables
-make run         # start the API, the worker and the fake bank
+make start       # start everything
+make demo        # send one payment 50 times and see it charged once
+make load        # send 300 payments a second and measure them
+make reconcile   # compare our books with the bank's now
+make stop        # stop everything and keep the data
 ```
 
-Then, in another terminal:
+The dashboard is at http://127.0.0.1:3005, and Temporal's page with the running
+workflows is at http://127.0.0.1:8243.
+
+These also need Go. The demos start their own copy of the engine with an empty
+database:
 
 ```
-make demo           # send one payment 50 times and see it charged once
 make demo-crash     # kill the worker in the middle of 20 payments
 make demo-refunds   # refund one payment 20 times at once, with the shop offline
 make demo-reconcile # plant five mistakes in the books and find them
-make dashboards     # start Prometheus and Grafana
 make test           # run every test
 ```
 
-See every payment's workflow at http://127.0.0.1:8243, and the dashboard at
-http://127.0.0.1:3005.
+To change the code, use `make up`, `make migrate` and `make run`. They run
+PostgreSQL and Temporal in Docker and the rest outside it.
+
+It uses ports 3005, 5440, 7243, 8085, 8243 and 9095. The demos also use 8086, 8087
+and 50062, and `make run` uses 8088 and 50061.
 
 ## API
 
@@ -91,9 +118,9 @@ result, get it again, send the same request with the same key, or set a webhook.
 | 3a. The bank approves | held → merchant | succeeded |
 | 3b. The bank declines | held → customer | failed |
 
-Temporal remembers which steps are done. If the worker is killed, another one
-carries on from the last finished step. The step that was cut off runs again, so
-every step must be safe to repeat:
+Temporal remembers which payments are not finished. If it hears nothing from a worker
+for 5 seconds, another one takes over. Steps may then run again, so every step must
+be safe to repeat:
 
 - **Asking the bank:** every attempt sends the same reference, and the bank moves
   money once per reference.
@@ -113,13 +140,13 @@ bank is deciding.
 **Why not hold a database lock while asking the bank?** The bank can take seconds,
 or be down for hours. Every other payment by that customer would be stuck.
 
-**What if the API crashes after saving a payment but before starting its workflow?**
-The payment row records whether its workflow was started. The worker looks for ones
-that were missed and starts them. This also covers Temporal being down.
+**What if Temporal is down?** The API does not talk to it. It only saves the payment,
+and the worker looks for new ones and starts them. So payments are still accepted,
+and wait in PostgreSQL until Temporal is back.
 
 **What if something can never work?** If the bank rejects the request itself, the
-workflow fails and shows up in Temporal. The payment stays pending with its money
-held until a person looks at it.
+workflow finishes the other payments of its group, then fails and shows up in Temporal.
+The payment stays pending with its money held until a person looks at it.
 
 ## How double charges are prevented
 
@@ -248,7 +275,9 @@ last check, however old it is, and every open mismatch.
 
 ## What is measured
 
-`make dashboards` shows, among other things:
+![The dashboard during the load test](docs/dashboard.png)
+
+The dashboard shows, among other things:
 
 - **Mismatches**, which should always be 0
 - **Oldest wait**, which grows if payments get stuck for any reason
@@ -257,6 +286,43 @@ last check, however old it is, and every open mismatch.
 
 Numbers that must be right, such as mismatches and pending payments, are read from the
 database. The rest are counted in memory, so a crash can lose a few.
+
+## How fast it is
+
+`make load` sends 300 payments a second for 30 seconds, waits until all are finished and
+compares them with the bank. The first version (commit `9400273`) could not keep up with
+100 a second:
+
+| | First version, 100 a second | Now, 100 a second | Now, 300 a second |
+|---|---|---|---|
+| Accepted: half / 99% within | 1,478 ms / 2,007 ms | 1.7 ms / 115 ms | 1.1 ms / 25 ms |
+| Finished: half / 99% within | 65 s / 121 s | 0.6 s / 5.4 s | 0.6 s / 5.4 s |
+| Different from the bank's records | 0 | 0 | 0 |
+
+Measured on an Apple M5 laptop with everything in Docker and empty databases. The first
+two columns are runs of 20 seconds, which include the slow first moments after starting.
+The last one is a run of 130 seconds, the slower of two. The 99% for finishing includes
+payments whose bank answer got lost, which takes 2 seconds to notice each time.
+
+Measuring showed five problems, one after the other:
+
+| Problem | Fix |
+|---|---|
+| Every request waited until Temporal had saved a new workflow | The API only saves the payment. The worker starts the workflow |
+| Every payment updated the balance of the same "held" account, so all of them waited for one row | That balance is no longer stored. The account's entries still say how much it holds |
+| Temporal's development server waited for the disk on every write | It uses SQLite's write-ahead log |
+| Temporal saved every step: 17 events per payment | The worker tries a step up to 3 times itself. Temporal takes over only if that fails |
+| Every payment had its own workflow, and Temporal got slower as they added up: from 178 finished payments a second to 92 within two minutes | Payments that arrive together share a workflow, up to 50 of them. Each one still runs its own steps, so none waits for another |
+
+**What limits it now?** The laptop, which also runs the databases and the load test. It
+kept up with 500 a second in three runs of a minute, but fell behind in two of three longer
+runs. Sent 1,000 a second, it finished 490 to 640, and the rest waited.
+
+**What happens to payments that wait?** They stay in PostgreSQL. Customers wait longer,
+but nothing is lost, and the API keeps accepting.
+
+**Why not skip Temporal when all goes well?** The worker would then have to remember
+what it was doing, which is the hard part that Temporal solves.
 
 ## How a transfer works
 
@@ -285,13 +351,14 @@ balance makes reads fast, and can always be checked against the entries.
 
 ## Known limits
 
-- Every payment locks the same held account for a moment, which will limit how many
-  payments per second it can handle. Week 6 will measure this.
+- All payments of one merchant update that merchant's balance, so they wait for each
+  other for a moment. A very large merchant would need its balance split up.
+- Changing a workflow's steps while payments are running needs Temporal's versioning,
+  which this project does not use. Payments that were halfway must be restarted with
+  `temporal workflow reset`, which is safe because every step can be repeated.
 - The daily check reads every payment and ledger entry. That is fine for thousands of
   payments. Millions would need totals saved per day.
 - Nobody is called when something is wrong. The dashboard only shows it.
-- The dashboards read numbers from programs outside Docker, which works on a Mac. On
-  Linux, set `ADDR` and `METRICS_ADDR` to an address that Docker can reach.
 - Webhooks can be sent to any address, including ones inside a private network. That
   must be blocked before anyone else can use the API.
 - A merchant whose server hangs can keep all 8 senders busy for 15 seconds at a time,
@@ -307,4 +374,4 @@ balance makes reads fast, and can always be checked against the entries.
 - [x] Week 3: fake bank and Temporal workflow
 - [x] Week 4: refunds and signed webhooks
 - [x] Week 5: reconciliation and dashboards
-- [ ] Week 6: load test, docs and demo
+- [x] Week 6: load test and one-command setup

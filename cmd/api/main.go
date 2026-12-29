@@ -16,7 +16,6 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/env"
 	"github.com/vishvam7738/payment-engine/internal/ledger"
 	"github.com/vishvam7738/payment-engine/internal/payments"
-	"github.com/vishvam7738/payment-engine/internal/process"
 	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
@@ -41,15 +40,8 @@ func run(log *slog.Logger) error {
 	}
 	defer pool.Close()
 
-	cfg := process.ConfigFromEnv()
-	temporalClient, err := process.NewTemporalClient(cfg, log)
-	if err != nil {
-		return err
-	}
-	defer temporalClient.Close()
-
 	l := ledger.New(pool)
-	service := payments.New(pool, l, process.Starter{Client: temporalClient, Queue: cfg.Queue}, log)
+	service := payments.New(pool, l)
 	addr := env.Or("ADDR", defaultAddr)
 	server := &http.Server{
 		Addr:              addr,

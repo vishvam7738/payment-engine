@@ -240,23 +240,6 @@ func TestParallelRefundsDoNotDeadlock(t *testing.T) {
 	f.want(there, payments.StatusSucceeded, 500, 500)
 }
 
-func TestMissedRefundIsStartedLater(t *testing.T) {
-	f := setup(t)
-	p := f.paid(400)
-	f.starter.down = true
-	r := f.refund("", p, 100)
-	f.wantRefund(r, payments.StatusPending, "")
-	f.starter.down = false
-	for range 2 {
-		if _, err := f.service.StartMissed(t.Context(), 0); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := f.starter.refunds[r.ID]; got != 1 {
-		t.Errorf("refund was started %d times, want 1", got)
-	}
-}
-
 // Every payment and refund that ends tells the merchant exactly once.
 func TestMerchantIsToldEveryResult(t *testing.T) {
 	f := setup(t)

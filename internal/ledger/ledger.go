@@ -84,7 +84,9 @@ func (l *Ledger) OpenAccount(ctx context.Context, name string, openingBalance in
 func (l *Ledger) Account(ctx context.Context, id int64) (Account, error) {
 	account := Account{ID: id}
 	err := l.pool.QueryRow(ctx,
-		`SELECT name, balance FROM accounts WHERE id = $1`, id).Scan(&account.Name, &account.Balance)
+		`SELECT name, CASE WHEN keeps_balance THEN balance ELSE
+			(SELECT coalesce(sum(amount), 0)::bigint FROM ledger_entries WHERE account_id = $1) END
+		FROM accounts WHERE id = $1`, id).Scan(&account.Name, &account.Balance)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
@@ -139,7 +141,7 @@ func (l *Ledger) TransferTx(ctx context.Context, tx pgx.Tx, fromID, toID, amount
 	// Safe to check only now: nobody else can change these balances until this
 	// database transaction ends.
 	from := accounts[fromID]
-	if !from.allowNegative && from.balance < amount {
+	if from.keepsBalance && !from.allowNegative && from.balance < amount {
 		return 0, ErrInsufficientFunds
 	}
 
@@ -149,10 +151,10 @@ func (l *Ledger) TransferTx(ctx context.Context, tx pgx.Tx, fromID, toID, amount
 		description).Scan(&transactionID); err != nil {
 		return 0, fmt.Errorf("insert ledger transaction: %w", err)
 	}
-	if err := post(ctx, tx, transactionID, fromID, -amount); err != nil {
+	if err := post(ctx, tx, transactionID, fromID, -amount, from.keepsBalance); err != nil {
 		return 0, err
 	}
-	if err := post(ctx, tx, transactionID, toID, amount); err != nil {
+	if err := post(ctx, tx, transactionID, toID, amount, accounts[toID].keepsBalance); err != nil {
 		return 0, err
 	}
 	return transactionID, nil
@@ -161,6 +163,7 @@ func (l *Ledger) TransferTx(ctx context.Context, tx pgx.Tx, fromID, toID, amount
 type lockedAccount struct {
 	balance       int64
 	allowNegative bool
+	keepsBalance  bool
 }
 
 // lockAccounts locks both accounts until the database transaction ends.
@@ -171,13 +174,21 @@ type lockedAccount struct {
 // NO KEY UPDATE still blocks other transfers, but not the shared lock that
 // PostgreSQL takes on an account when a new payment row points at it. With plain
 // FOR UPDATE, two payments between the same accounts can deadlock.
+//
+// Accounts that keep no balance are not locked, because nothing in them changes.
+// Every payment goes through one of those, so a lock would make them all wait.
 func lockAccounts(ctx context.Context, tx pgx.Tx, a, b int64) (map[int64]lockedAccount, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT id, balance, allow_negative
-		FROM accounts
-		WHERE id IN ($1, $2)
-		ORDER BY id
-		FOR NO KEY UPDATE`, a, b)
+		WITH locked AS (
+			SELECT id, balance, allow_negative
+			FROM accounts
+			WHERE id IN ($1, $2) AND keeps_balance
+			ORDER BY id
+			FOR NO KEY UPDATE
+		)
+		SELECT id, balance, allow_negative, TRUE FROM locked
+		UNION ALL
+		SELECT id, 0, allow_negative, FALSE FROM accounts WHERE id IN ($1, $2) AND NOT keeps_balance`, a, b)
 	if err != nil {
 		return nil, fmt.Errorf("lock accounts: %w", err)
 	}
@@ -187,7 +198,7 @@ func lockAccounts(ctx context.Context, tx pgx.Tx, a, b int64) (map[int64]lockedA
 	for rows.Next() {
 		var id int64
 		var account lockedAccount
-		if err := rows.Scan(&id, &account.balance, &account.allowNegative); err != nil {
+		if err := rows.Scan(&id, &account.balance, &account.allowNegative, &account.keepsBalance); err != nil {
 			return nil, fmt.Errorf("lock accounts: %w", err)
 		}
 		accounts[id] = account
@@ -201,12 +212,16 @@ func lockAccounts(ctx context.Context, tx pgx.Tx, a, b int64) (map[int64]lockedA
 	return accounts, nil
 }
 
-// post records one ledger entry and applies it to the account's balance.
-func post(ctx context.Context, tx pgx.Tx, transactionID, accountID, amount int64) error {
+// post records one ledger entry and applies it to the account's balance, if it
+// keeps one.
+func post(ctx context.Context, tx pgx.Tx, transactionID, accountID, amount int64, keepsBalance bool) error {
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO ledger_entries (transaction_id, account_id, amount) VALUES ($1, $2, $3)`,
 		transactionID, accountID, amount); err != nil {
 		return fmt.Errorf("insert ledger entry: %w", err)
+	}
+	if !keepsBalance {
+		return nil
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE accounts SET balance = balance + $2 WHERE id = $1`,

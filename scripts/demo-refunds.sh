@@ -1,20 +1,10 @@
 #!/usr/bin/env bash
 # Refunds one payment 20 times at once, then shows a shop that was offline
-# receiving every signed message. Needs the API running: make run
-set -euo pipefail
-cd "$(dirname "$0")/.."
-
-url="${API_URL:-http://127.0.0.1:8085}"
+# receiving every signed message.
+. "$(dirname "$0")/lib.sh"
+start_engine
 shop="127.0.0.1:8087"
-key="demo-$(date +%s)-$$"
-
-send() { curl -sS --fail-with-body -X "$1" "$url$2" -H "Idempotency-Key: ${4:-none}" -d "$3"; }
-field() { sed -E "s/.*\"$1\":\"?([^\",}]+).*/\1/"; }
-get() { curl -sS --fail-with-body "$url$1"; }
-
-go build -o bin/ ./cmd/shop
-messages=$(mktemp)
-trap 'kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; rm -f "$messages"' EXIT
+messages="$logs/messages"
 
 customer=$(send POST /v1/accounts '{"name":"Asha","opening_balance":1000000}' | field id)
 merchant=$(send POST /v1/accounts '{"name":"Book shop"}' | field id)
@@ -23,7 +13,7 @@ secret=$(send PUT "/v1/accounts/$merchant/webhook" "{\"url\":\"http://$shop/webh
 echo "Paying 49900 paise..."
 status=failed
 for try in $(seq 10); do # the bank says no to one payment in ten
-  payment=$(send POST /v1/payments "{\"customer_id\":$customer,\"merchant_id\":$merchant,\"amount\":49900,\"description\":\"Books\"}" "$key-pay-$try" | field id)
+  payment=$(send POST /v1/payments "{\"customer_id\":$customer,\"merchant_id\":$merchant,\"amount\":49900,\"description\":\"Books\"}" "pay-$try" | field id)
   for _ in $(seq 120); do
     status=$(get "/v1/payments/$payment" | field status)
     [ "$status" = pending ] || break
@@ -34,9 +24,9 @@ done
 [ "$status" = succeeded ] || { echo "the payment is still $status" >&2; exit 1; }
 
 echo "Sending 20 different refunds of 10000 paise at once..."
-export url key payment
+export url payment
 seq 20 | xargs -P 20 -I{} sh -c \
-  'curl -sS -o /dev/null -w "%{http_code}\n" -X POST "$url/v1/payments/$payment/refunds" -H "Idempotency-Key: $key-refund-{}" -d "{\"amount\":10000}"' \
+  'curl -sS -o /dev/null -w "%{http_code}\n" -X POST "$url/v1/payments/$payment/refunds" -H "Idempotency-Key: refund-{}" -d "{\"amount\":10000}"' \
   | sort | uniq -c | sed 's/202/202 allowed/; s/409/409 refused, more than was paid/'
 
 echo "The shop was offline all this time. Starting it..."

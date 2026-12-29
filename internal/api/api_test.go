@@ -30,18 +30,14 @@ type client struct {
 	payments *payments.Service
 }
 
-// noStarter leaves everything pending, so each test decides what the bank says.
-type noStarter struct{}
-
-func (noStarter) StartPayment(context.Context, int64) error { return nil }
-func (noStarter) StartRefund(context.Context, int64) error  { return nil }
-
+// newClient runs the API without a worker. Payments stay pending, so each test
+// decides what the bank says.
 func newClient(t *testing.T) *client {
 	t.Helper()
 	pool := dbtest.Pool(t, "api")
 	l := ledger.New(pool)
 	log := slog.New(slog.DiscardHandler)
-	service := payments.New(pool, l, noStarter{}, log)
+	service := payments.New(pool, l)
 	server := httptest.NewServer(api.New(l, service, webhooks.New(pool, log), log))
 	t.Cleanup(server.Close)
 	return &client{url: server.URL, pool: pool, payments: service}

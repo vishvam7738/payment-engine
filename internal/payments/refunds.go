@@ -50,8 +50,8 @@ func scanRefund(row pgx.Row) (Refund, error) {
 	return r, err
 }
 
-// CreateRefund takes the money back from the merchant and starts the refund. The
-// bank decides later, so a new refund is pending.
+// CreateRefund takes the money back from the merchant. The bank decides later, so
+// a new refund is pending.
 //
 // It works like Create: the same key and request always return the same refund,
 // and a refund that is not allowed is a saved result, not an error.
@@ -90,12 +90,8 @@ func (s *Service) CreateRefund(ctx context.Context, key string, req RefundReques
 		return Refund{}, false, fmt.Errorf("create refund: %w", err)
 	}
 
-	if !replayed {
-		if r.Status == StatusPending {
-			s.startNow(ctx, s.refundWork(), r.ID)
-		} else {
-			r.measure()
-		}
+	if !replayed && r.Status != StatusPending {
+		r.measure()
 	}
 	return r, replayed, nil
 }

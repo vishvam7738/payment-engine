@@ -2,6 +2,7 @@ package process_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,11 +11,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/temporal"
 	"google.golang.org/grpc"
 
 	"github.com/vishvam7738/payment-engine/internal/bank"
@@ -54,23 +59,19 @@ type system struct {
 
 const startBalance = 1_000_000
 
-// newSystem starts a fake bank and everything the API needs, but no worker.
+// newSystem starts a fake bank, but no worker.
 func newSystem(t *testing.T, chaos bank.Chaos) *system {
 	t.Helper()
-	s := &system{t: t, pool: dbtest.Pool(t, "process"), cfg: process.ConfigFromEnv()}
-	s.cfg.DatabaseURL = dbtest.URL(t, "process")
+	// A database per test, because a worker takes every payment it finds.
+	name := "process_" + strings.ToLower(t.Name())
+	s := &system{t: t, pool: dbtest.Pool(t, name), cfg: process.ConfigFromEnv()}
+	s.cfg.DatabaseURL = dbtest.URL(t, name)
 	s.cfg.Queue = fmt.Sprintf("test-%s-%d", t.Name(), time.Now().UnixNano())
 
 	s.cfg.BankAddr = s.startBank("127.0.0.1:0", chaos)
 
-	log := slog.New(slog.DiscardHandler)
-	temporalClient, err := process.NewTemporalClient(s.cfg, log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(temporalClient.Close)
 	l := ledger.New(s.pool)
-	s.service = payments.New(s.pool, l, process.Starter{Client: temporalClient, Queue: s.cfg.Queue}, log)
+	s.service = payments.New(s.pool, l)
 
 	for id, balance := range map[*int64]int64{&s.customer: startBalance, &s.merchant: 0} {
 		account, err := l.OpenAccount(t.Context(), "test", balance)
@@ -222,6 +223,86 @@ func TestKilledWorker(t *testing.T) {
 	s.checkBooks(30)
 }
 
+// temporalSteps returns how many steps Temporal had to take over in the group that
+// starts with this payment, and the error its workflow ended with.
+func (s *system) temporalSteps(paymentID int64) (count int, workflowErr error) {
+	s.t.Helper()
+	c, err := process.NewTemporalClient(s.cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(s.t.Context(), 20*time.Second)
+	defer cancel()
+	var id string
+	s.waitUntil("the workflow is started", 20*time.Second, func() bool {
+		found, err := c.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+			Query: fmt.Sprintf(`WorkflowId STARTS_WITH "%s-payment-%d-"`, s.cfg.Queue, paymentID)})
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		if len(found.GetExecutions()) == 0 {
+			return false
+		}
+		id = found.GetExecutions()[0].GetExecution().GetWorkflowId()
+		return true
+	})
+	workflowErr = c.GetWorkflow(ctx, id, "").Get(ctx, nil)
+	if ctx.Err() != nil {
+		s.t.Fatal("the workflow did not end")
+	}
+	history := c.GetWorkflowHistory(ctx, id, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for history.HasNext() {
+		event, err := history.Next()
+		if err != nil {
+			s.t.Fatal(err)
+		}
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED {
+			count++
+		}
+	}
+	return count, workflowErr
+}
+
+// When nothing goes wrong, the worker does every step itself.
+func TestHealthyPaymentIsCheap(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t, bank.Chaos{})
+	s.startWorker()
+	s.pay(1)
+	steps, err := s.temporalSteps(s.count(`SELECT id FROM payments WHERE customer_id = $1`))
+	if steps != 0 || err != nil {
+		t.Errorf("Temporal ran %d steps and ended with %v, want 0 steps and no error", steps, err)
+	}
+	s.checkBooks(1)
+}
+
+// Trying again cannot fix a payment that the bank rejects, so it stops at once
+// and keeps the money held until a person has looked at it. The other payments of
+// its group are not affected.
+func TestRejectedPaymentStops(t *testing.T) {
+	t.Parallel()
+	s := newSystem(t, bank.Chaos{})
+	s.pay(3)
+	id := s.count(`SELECT min(id) FROM payments WHERE customer_id = $1`)
+	if _, err := s.pool.Exec(t.Context(), `INSERT INTO bank.transfers (reference, amount, approved) VALUES ($1, 999, true)`,
+		fmt.Sprintf("payment-%d", id)); err != nil {
+		t.Fatal(err)
+	}
+	s.startWorker()
+	steps, err := s.temporalSteps(id)
+	var failure *temporal.ApplicationError
+	if !errors.As(err, &failure) || failure.Type() != "NeedsAttention" {
+		t.Errorf("workflow ended with %v, want NeedsAttention", err)
+	}
+	if steps != 0 || s.pending() != 1 {
+		t.Errorf("%d more steps and %d payments pending, want 0 and 1", steps, s.pending())
+	}
+	if got := s.count(`SELECT balance FROM accounts WHERE id = $1`); got != startBalance-100-101-102 {
+		t.Errorf("customer has %d, want the money to stay held", got)
+	}
+}
+
 func TestStartingTwiceIsHarmless(t *testing.T) {
 	t.Parallel()
 	s := newSystem(t, bank.Chaos{})
@@ -232,16 +313,21 @@ func TestStartingTwiceIsHarmless(t *testing.T) {
 	defer temporalClient.Close()
 	starter := process.Starter{Client: temporalClient, Queue: s.cfg.Queue}
 
-	s.pay(1) // starts it once
+	s.pay(1)
 	id := s.count(`SELECT id FROM payments WHERE customer_id = $1`)
-	if err := starter.StartPayment(t.Context(), id); err != nil {
-		t.Errorf("start while running: %v", err)
+	start := func() {
+		t.Helper()
+		// Temporal can be slow to answer while many tests run.
+		s.waitUntil("Temporal starts the payment", 20*time.Second, func() bool {
+			return starter.StartPayments(t.Context(), []int64{id}) == nil
+		})
 	}
+	start()
+	start()
 	s.startWorker()
 	s.waitUntil("the payment is finished", 20*time.Second, func() bool { return s.pending() == 0 })
-	if err := starter.StartPayment(t.Context(), id); err != nil {
-		t.Errorf("start after finishing: %v", err)
-	}
+	start()
+	time.Sleep(time.Second) // time for the last one to do harm
 	s.checkBooks(1)
 }
 
@@ -253,7 +339,9 @@ func TestBankOutage(t *testing.T) {
 	s.bank.Stop()
 	s.startWorker()
 	s.pay(10)
-
+	s.waitUntil("every payment is started", 20*time.Second, func() bool {
+		return s.count(`SELECT count(*) FROM payments WHERE customer_id = $1 AND workflow_started_at IS NULL`) == 0
+	})
 	time.Sleep(4 * time.Second)
 	if got := s.pending(); got != 10 {
 		t.Errorf("%d payments pending while the bank is down, want 10", got)
@@ -261,6 +349,9 @@ func TestBankOutage(t *testing.T) {
 	s.startBank(s.cfg.BankAddr, bank.Chaos{})
 	s.waitUntil("every payment is finished", 30*time.Second, func() bool { return s.pending() == 0 })
 	s.checkBooks(10)
+	if steps, err := s.temporalSteps(s.count(`SELECT min(id) FROM payments WHERE customer_id = $1`)); steps == 0 || err != nil {
+		t.Errorf("Temporal ran %d steps and ended with %v, want it to take over during the outage", steps, err)
+	}
 }
 
 // Refunds survive a killed worker in the same way as payments.
@@ -316,10 +407,8 @@ func TestKilledWorkerDuringRefunds(t *testing.T) {
 
 // The worker is killed after the merchant got the message but before it could
 // save that. Another worker must send the same message again.
-//
-// This test is not parallel, because workers of other tests would take the
-// message.
 func TestWebhookSurvivesKilledWorker(t *testing.T) {
+	t.Parallel()
 	s := newSystem(t, bank.Chaos{})
 	var secret string
 	var attempts atomic.Int32

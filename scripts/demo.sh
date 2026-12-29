@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sends one payment 50 times at once and shows that it is charged once.
-# Needs the API running: make run
+# Needs the API running: make start
 set -euo pipefail
 
 url="${API_URL:-http://127.0.0.1:8085}"

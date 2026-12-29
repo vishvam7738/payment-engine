@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,10 +30,8 @@ const (
 	ReasonBankDeclined      = "bank_declined"
 )
 
-const (
-	startTimeout   = 2 * time.Second
-	startBatchSize = 100
-)
+// GroupSize is the most payments, or refunds, that StartNew puts in one group.
+const GroupSize = 50
 
 var (
 	ErrNotFound = errors.New("payment not found")
@@ -64,22 +61,20 @@ type Payment struct {
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 }
 
-// Starter starts the background work that finishes a pending payment or refund.
-// Starting the same one twice must be harmless.
+// Starter starts the background work that finishes a group of pending payments or
+// refunds. Starting the same one twice must be harmless.
 type Starter interface {
-	StartPayment(ctx context.Context, id int64) error
-	StartRefund(ctx context.Context, id int64) error
+	StartPayments(ctx context.Context, ids []int64) error
+	StartRefunds(ctx context.Context, ids []int64) error
 }
 
 type Service struct {
-	pool    *pgxpool.Pool
-	ledger  *ledger.Ledger
-	starter Starter
-	log     *slog.Logger
+	pool   *pgxpool.Pool
+	ledger *ledger.Ledger
 }
 
-func New(pool *pgxpool.Pool, l *ledger.Ledger, starter Starter, log *slog.Logger) *Service {
-	return &Service{pool: pool, ledger: l, starter: starter, log: log}
+func New(pool *pgxpool.Pool, l *ledger.Ledger) *Service {
+	return &Service{pool: pool, ledger: l}
 }
 
 const columns = `id, customer_id, merchant_id, amount, description, status, failure_reason, refunded_amount, bank_transfer_id,
@@ -93,8 +88,8 @@ func scan(row pgx.Row) (Payment, error) {
 	return p, err
 }
 
-// Create holds the customer's money and starts the payment. The bank decides
-// later, so a new payment is pending.
+// Create holds the customer's money. The bank decides later, so a new payment is
+// pending.
 //
 // Calling it again with the same key and request returns the same payment with
 // replayed set to true, and moves no money. A payment that fails for lack of
@@ -139,69 +134,60 @@ func (s *Service) Create(ctx context.Context, key string, req Request) (p Paymen
 		return Payment{}, false, fmt.Errorf("create payment: %w", err)
 	}
 
-	if !replayed {
-		if p.Status == StatusPending {
-			s.startNow(ctx, s.paymentWork(), p.ID)
-		} else {
-			p.measure()
-		}
+	if !replayed && p.Status != StatusPending {
+		p.measure()
 	}
 	return p, replayed, nil
 }
 
-// work is a table whose pending rows are finished in the background.
-type work struct {
-	table string
-	start func(ctx context.Context, id int64) error
-}
-
-func (s *Service) paymentWork() work { return work{"payments", s.starter.StartPayment} }
-func (s *Service) refundWork() work  { return work{"refunds", s.starter.StartRefund} }
-
-// startNow starts a row that was just saved. A problem here must not fail the
-// request, because StartMissed will pick the row up.
-func (s *Service) startNow(ctx context.Context, w work, id int64) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
-	defer cancel()
-	if err := s.start(ctx, w, id); err != nil {
-		s.log.Warn("will be started later", "table", w.table, "id", id, "error", err)
-	}
-}
-
-func (s *Service) start(ctx context.Context, w work, id int64) error {
-	if err := w.start(ctx, id); err != nil {
-		return err
-	}
-	// If we crash before this line, StartMissed starts it again. That is safe.
-	_, err := s.pool.Exec(ctx, `UPDATE `+w.table+` SET workflow_started_at = now() WHERE id = $1`, id)
-	return err
-}
-
-// StartMissed starts pending payments and refunds that were saved but could not
-// be started, because of a crash or because Temporal was down. It returns how
-// many it started. Ones newer than minAge are still being started by the API.
-func (s *Service) StartMissed(ctx context.Context, minAge time.Duration) (started int, err error) {
-	for _, w := range []work{s.paymentWork(), s.refundWork()} {
-		rows, err := s.pool.Query(ctx, `
-			SELECT id FROM `+w.table+`
-			WHERE status = 'pending' AND workflow_started_at IS NULL AND created_at <= now() - $1::interval
-			ORDER BY created_at
-			LIMIT $2`, minAge, startBatchSize)
+// StartNew starts the background work of pending payments and refunds that do
+// not have it yet, oldest first, and returns how many it started.
+//
+// Create does not do this itself, so callers never wait for Temporal, and a
+// payment is accepted even while Temporal is down.
+func (s *Service) StartNew(ctx context.Context, starter Starter) (started int, err error) {
+	for _, work := range []struct {
+		table string
+		start func(ctx context.Context, ids []int64) error
+	}{{"payments", starter.StartPayments}, {"refunds", starter.StartRefunds}} {
+		n, err := s.startNew(ctx, work.table, work.start)
+		started += n
 		if err != nil {
-			return started, fmt.Errorf("find missed %s: %w", w.table, err)
-		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
-		if err != nil {
-			return started, fmt.Errorf("find missed %s: %w", w.table, err)
-		}
-		for _, id := range ids {
-			if err := s.start(ctx, w, id); err != nil {
-				return started, fmt.Errorf("start %s %d: %w", w.table, id, err)
-			}
-			started++
+			return started, fmt.Errorf("start new %s: %w", work.table, err)
 		}
 	}
 	return started, nil
+}
+
+func (s *Service) startNew(ctx context.Context, table string, start func(context.Context, []int64) error) (int, error) {
+	var ids []int64
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		// SKIP LOCKED gives each worker different ones.
+		rows, err := tx.Query(ctx, `
+			UPDATE `+table+` SET workflow_started_at = now()
+			WHERE id IN (
+				SELECT id FROM `+table+`
+				WHERE status = 'pending' AND workflow_started_at IS NULL
+				ORDER BY created_at
+				LIMIT $1
+				FOR NO KEY UPDATE SKIP LOCKED
+			)
+			RETURNING id`, GroupSize)
+		if err != nil {
+			return err
+		}
+		ids, err = pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil || len(ids) == 0 {
+			return err
+		}
+		// The update is saved only if this works. If we crash in between, they are
+		// started again, which is harmless.
+		return start(ctx, ids)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(ids), nil
 }
 
 // Settle gives the held money to the merchant, because the bank approved.

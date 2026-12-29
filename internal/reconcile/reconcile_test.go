@@ -25,12 +25,6 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/reconcile"
 )
 
-// noStarter leaves everything pending, so each test decides when to finish it.
-type noStarter struct{}
-
-func (noStarter) StartPayment(context.Context, int64) error { return nil }
-func (noStarter) StartRefund(context.Context, int64) error  { return nil }
-
 type fixture struct {
 	t                  *testing.T
 	pool               *pgxpool.Pool
@@ -47,7 +41,7 @@ func setup(t *testing.T) *fixture {
 	log := slog.New(slog.DiscardHandler)
 	f := &fixture{t: t, pool: dbtest.Pool(t, "reconcile")}
 	l := ledger.New(f.pool)
-	f.payments = payments.New(f.pool, l, noStarter{}, log)
+	f.payments = payments.New(f.pool, l)
 	f.bank = connect(t, bank.NewServer(f.pool, bank.Chaos{DeclineRate: 0.3}))
 	f.service = reconcile.New(f.pool, f.bank, log)
 	for _, id := range []*int64{&f.customer, &f.merchant} {

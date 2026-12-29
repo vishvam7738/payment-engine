@@ -1,4 +1,4 @@
-// Package dbtest gives each test package its own empty database.
+// Package dbtest creates empty databases for tests.
 package dbtest
 
 import (
@@ -14,15 +14,12 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/db"
 )
 
-var (
-	once     sync.Once
-	testURL  string
-	setupErr error
-)
+// databases has one function per name, which creates the database only once.
+var databases sync.Map
 
-// Pool connects to the test database for the calling package. The database is
-// recreated on every run. Tests in one package share it, so each test must
-// create its own accounts.
+// Pool connects to the test database with the given name. It is recreated on
+// every run. Tests that use the same name share it, so each of them must create
+// its own accounts. Names must be unique across packages.
 func Pool(t *testing.T, name string) *pgxpool.Pool {
 	t.Helper()
 	pool, err := db.Connect(t.Context(), URL(t, name))
@@ -36,11 +33,14 @@ func Pool(t *testing.T, name string) *pgxpool.Pool {
 // URL returns the address of the same database that Pool connects to.
 func URL(t *testing.T, name string) string {
 	t.Helper()
-	once.Do(func() { testURL, setupErr = create(context.Background(), "payment_engine_test_"+name) })
-	if setupErr != nil {
-		t.Fatalf("create test database: %v", setupErr)
+	createOnce, _ := databases.LoadOrStore(name, sync.OnceValues(func() (string, error) {
+		return create(context.Background(), "payment_engine_test_"+name)
+	}))
+	address, err := createOnce.(func() (string, error))()
+	if err != nil {
+		t.Fatalf("create test database: %v", err)
 	}
-	return testURL
+	return address
 }
 
 func create(ctx context.Context, name string) (string, error) {

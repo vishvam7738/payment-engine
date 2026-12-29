@@ -32,4 +32,18 @@ jobs:
           exit 1
         shell: bash # stops at a failed test even though its output goes through tee
       - name: Show the crash demo
-        run: make migrate demo-crash
+        run: make demo-crash
+      - name: Show the refund demo
+        run: make demo-refunds
+      - name: Show the reconciliation demo
+        run: make demo-reconcile
+
+  # The way that the README says to run it, with only Docker.
+  one-command:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: make start
+      - run: make demo
+      - run: make load RATE=20 DURATION=20s

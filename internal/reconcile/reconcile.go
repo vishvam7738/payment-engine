@@ -270,23 +270,25 @@ WITH bank AS (
 // checkOwnBooks needs no outside data. It is a single statement, so it sees one
 // moment in time and is not confused by payments that are being saved.
 const checkOwnBooks = `
-WITH found AS (
+WITH totals AS (
+	SELECT account_id, sum(amount) AS total FROM ledger_entries GROUP BY account_id
+), found AS (
 	SELECT 'wrong_balance' AS kind, 'account-' || a.id AS reference, NULL::timestamptz AS occurred_at,
 		format('the balance is %s, its entries add up to %s', a.balance, coalesce(e.total, 0)) AS detail
 	FROM accounts a
-	LEFT JOIN (SELECT account_id, sum(amount) AS total FROM ledger_entries GROUP BY account_id) e
-		ON e.account_id = a.id
-	WHERE a.balance <> coalesce(e.total, 0)
+	LEFT JOIN totals e ON e.account_id = a.id
+	WHERE a.keeps_balance AND a.balance <> coalesce(e.total, 0)
 	UNION ALL
 	SELECT 'wrong_held_total', a.code, NULL,
-		format('%s is held, pending ones add up to %s', a.balance, pending.total)
+		format('%s is held, pending ones add up to %s', coalesce(held.total, 0), pending.total)
 	FROM accounts a
+	LEFT JOIN totals held ON held.account_id = a.id
 	JOIN (
 		SELECT 'payments_held' AS code, coalesce(sum(amount), 0) AS total FROM payments WHERE status = 'pending'
 		UNION ALL
 		SELECT 'refunds_held', coalesce(sum(amount), 0) FROM refunds WHERE status = 'pending'
 	) pending ON pending.code = a.code
-	WHERE a.balance <> pending.total
+	WHERE coalesce(held.total, 0) <> pending.total
 	UNION ALL
 	SELECT 'wrong_refund_total', 'payment-' || p.id, NULL,
 		format('refunded_amount is %s, the refunds add up to %s', p.refunded_amount, coalesce(r.total, 0))

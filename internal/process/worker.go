@@ -23,8 +23,8 @@ import (
 
 const (
 	bankTimeout   = 2 * time.Second
-	sweepInterval = 2 * time.Second
-	sweepMinAge   = 5 * time.Second // younger ones are still being started by the API
+	startInterval = 100 * time.Millisecond // how often to look for new payments
+	startRetry    = 2 * time.Second        // after a problem, such as Temporal being down
 	stopTimeout   = 10 * time.Second
 )
 
@@ -33,7 +33,7 @@ type Config struct {
 	DatabaseURL  string
 	TemporalAddr string
 	BankAddr     string
-	Queue        string // workers and the API must use the same one
+	Queue        string // workers with the same one share the work
 	MetricsAddr  string // where the worker shows its metrics; empty turns them off
 }
 
@@ -49,8 +49,7 @@ func ConfigFromEnv() Config {
 	}
 }
 
-// NewTemporalClient connects when first used, so the API can accept payments
-// even while Temporal is down.
+// NewTemporalClient connects when first used.
 func NewTemporalClient(cfg Config, log *slog.Logger) (client.Client, error) {
 	c, err := client.NewLazyClient(client.Options{
 		HostPort: cfg.TemporalAddr,
@@ -81,10 +80,10 @@ func RunWorker(ctx context.Context, cfg Config, log *slog.Logger) error {
 	}
 	defer bankClient.Close()
 
-	service := payments.New(pool, ledger.New(pool), Starter{temporalClient, cfg.Queue}, log)
+	service := payments.New(pool, ledger.New(pool))
 	w := worker.New(temporalClient, cfg.Queue, worker.Options{WorkerStopTimeout: stopTimeout})
-	w.RegisterWorkflow(PaymentWorkflow)
-	w.RegisterWorkflow(RefundWorkflow)
+	w.RegisterWorkflow(PaymentsWorkflow)
+	w.RegisterWorkflow(RefundsWorkflow)
 	w.RegisterActivity(&Steps{Payments: service, Bank: bankClient})
 	if err := w.Start(); err != nil {
 		return fmt.Errorf("start worker (did you run `make up`?): %w", err)
@@ -105,21 +104,27 @@ func RunWorker(ctx context.Context, cfg Config, log *slog.Logger) error {
 		})
 	}
 
-	ticker := time.NewTicker(sweepInterval)
-	defer ticker.Stop()
-	for {
+	startWorkflows(ctx, service, Starter{temporalClient, cfg.Queue}, log)
+	log.Info("worker stopping")
+	return nil
+}
+
+// startWorkflows starts the background work of new payments and refunds until ctx
+// ends.
+func startWorkflows(ctx context.Context, service *payments.Service, starter Starter, log *slog.Logger) {
+	for ctx.Err() == nil {
+		started, err := service.StartNew(ctx, starter)
+		wait := startInterval
+		switch {
+		case err != nil && ctx.Err() == nil:
+			log.Error("payments will be started later", "error", err)
+			wait = startRetry
+		case started >= payments.GroupSize:
+			continue // there may be more
+		}
 		select {
 		case <-ctx.Done():
-			log.Info("worker stopping")
-			return nil
-		case <-ticker.C:
-			started, err := service.StartMissed(ctx, sweepMinAge)
-			if err != nil && ctx.Err() == nil {
-				log.Error("start missed work", "error", err)
-			}
-			if started > 0 {
-				log.Info("started missed work", "count", started)
-			}
+		case <-time.After(wait):
 		}
 	}
 }
