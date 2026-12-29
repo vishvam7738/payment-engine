@@ -9,6 +9,7 @@ package bankpb
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -174,11 +175,131 @@ func (x *TransferResponse) GetStatus() TransferResponse_Status {
 	return TransferResponse_STATUS_UNSPECIFIED
 }
 
+type ListTransfersRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Since         *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=since,proto3" json:"since,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListTransfersRequest) Reset() {
+	*x = ListTransfersRequest{}
+	mi := &file_bank_v1_bank_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListTransfersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListTransfersRequest) ProtoMessage() {}
+
+func (x *ListTransfersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bank_v1_bank_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListTransfersRequest.ProtoReflect.Descriptor instead.
+func (*ListTransfersRequest) Descriptor() ([]byte, []int) {
+	return file_bank_v1_bank_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ListTransfersRequest) GetSince() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Since
+	}
+	return nil
+}
+
+type StatementLine struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	TransferId    string                  `protobuf:"bytes,1,opt,name=transfer_id,json=transferId,proto3" json:"transfer_id,omitempty"`
+	Reference     string                  `protobuf:"bytes,2,opt,name=reference,proto3" json:"reference,omitempty"`
+	Amount        int64                   `protobuf:"varint,3,opt,name=amount,proto3" json:"amount,omitempty"` // paise
+	Status        TransferResponse_Status `protobuf:"varint,4,opt,name=status,proto3,enum=bank.v1.TransferResponse_Status" json:"status,omitempty"`
+	CreatedAt     *timestamppb.Timestamp  `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StatementLine) Reset() {
+	*x = StatementLine{}
+	mi := &file_bank_v1_bank_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StatementLine) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StatementLine) ProtoMessage() {}
+
+func (x *StatementLine) ProtoReflect() protoreflect.Message {
+	mi := &file_bank_v1_bank_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StatementLine.ProtoReflect.Descriptor instead.
+func (*StatementLine) Descriptor() ([]byte, []int) {
+	return file_bank_v1_bank_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *StatementLine) GetTransferId() string {
+	if x != nil {
+		return x.TransferId
+	}
+	return ""
+}
+
+func (x *StatementLine) GetReference() string {
+	if x != nil {
+		return x.Reference
+	}
+	return ""
+}
+
+func (x *StatementLine) GetAmount() int64 {
+	if x != nil {
+		return x.Amount
+	}
+	return 0
+}
+
+func (x *StatementLine) GetStatus() TransferResponse_Status {
+	if x != nil {
+		return x.Status
+	}
+	return TransferResponse_STATUS_UNSPECIFIED
+}
+
+func (x *StatementLine) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
 var File_bank_v1_bank_proto protoreflect.FileDescriptor
 
 const file_bank_v1_bank_proto_rawDesc = "" +
 	"\n" +
-	"\x12bank/v1/bank.proto\x12\abank.v1\"G\n" +
+	"\x12bank/v1/bank.proto\x12\abank.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"G\n" +
 	"\x0fTransferRequest\x12\x1c\n" +
 	"\treference\x18\x01 \x01(\tR\treference\x12\x16\n" +
 	"\x06amount\x18\x02 \x01(\x03R\x06amount\"\xb9\x01\n" +
@@ -189,9 +310,20 @@ const file_bank_v1_bank_proto_rawDesc = "" +
 	"\x06Status\x12\x16\n" +
 	"\x12STATUS_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fSTATUS_APPROVED\x10\x01\x12\x13\n" +
-	"\x0fSTATUS_DECLINED\x10\x022G\n" +
+	"\x0fSTATUS_DECLINED\x10\x02\"H\n" +
+	"\x14ListTransfersRequest\x120\n" +
+	"\x05since\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x05since\"\xdb\x01\n" +
+	"\rStatementLine\x12\x1f\n" +
+	"\vtransfer_id\x18\x01 \x01(\tR\n" +
+	"transferId\x12\x1c\n" +
+	"\treference\x18\x02 \x01(\tR\treference\x12\x16\n" +
+	"\x06amount\x18\x03 \x01(\x03R\x06amount\x128\n" +
+	"\x06status\x18\x04 \x01(\x0e2 .bank.v1.TransferResponse.StatusR\x06status\x129\n" +
+	"\n" +
+	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt2\x91\x01\n" +
 	"\x04Bank\x12?\n" +
-	"\bTransfer\x12\x18.bank.v1.TransferRequest\x1a\x19.bank.v1.TransferResponseB<Z:github.com/vishvam7738/payment-engine/internal/bank/bankpbb\x06proto3"
+	"\bTransfer\x12\x18.bank.v1.TransferRequest\x1a\x19.bank.v1.TransferResponse\x12H\n" +
+	"\rListTransfers\x12\x1d.bank.v1.ListTransfersRequest\x1a\x16.bank.v1.StatementLine0\x01B<Z:github.com/vishvam7738/payment-engine/internal/bank/bankpbb\x06proto3"
 
 var (
 	file_bank_v1_bank_proto_rawDescOnce sync.Once
@@ -206,21 +338,29 @@ func file_bank_v1_bank_proto_rawDescGZIP() []byte {
 }
 
 var file_bank_v1_bank_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_bank_v1_bank_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_bank_v1_bank_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_bank_v1_bank_proto_goTypes = []any{
-	(TransferResponse_Status)(0), // 0: bank.v1.TransferResponse.Status
-	(*TransferRequest)(nil),      // 1: bank.v1.TransferRequest
-	(*TransferResponse)(nil),     // 2: bank.v1.TransferResponse
+	(TransferResponse_Status)(0),  // 0: bank.v1.TransferResponse.Status
+	(*TransferRequest)(nil),       // 1: bank.v1.TransferRequest
+	(*TransferResponse)(nil),      // 2: bank.v1.TransferResponse
+	(*ListTransfersRequest)(nil),  // 3: bank.v1.ListTransfersRequest
+	(*StatementLine)(nil),         // 4: bank.v1.StatementLine
+	(*timestamppb.Timestamp)(nil), // 5: google.protobuf.Timestamp
 }
 var file_bank_v1_bank_proto_depIdxs = []int32{
 	0, // 0: bank.v1.TransferResponse.status:type_name -> bank.v1.TransferResponse.Status
-	1, // 1: bank.v1.Bank.Transfer:input_type -> bank.v1.TransferRequest
-	2, // 2: bank.v1.Bank.Transfer:output_type -> bank.v1.TransferResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	5, // 1: bank.v1.ListTransfersRequest.since:type_name -> google.protobuf.Timestamp
+	0, // 2: bank.v1.StatementLine.status:type_name -> bank.v1.TransferResponse.Status
+	5, // 3: bank.v1.StatementLine.created_at:type_name -> google.protobuf.Timestamp
+	1, // 4: bank.v1.Bank.Transfer:input_type -> bank.v1.TransferRequest
+	3, // 5: bank.v1.Bank.ListTransfers:input_type -> bank.v1.ListTransfersRequest
+	2, // 6: bank.v1.Bank.Transfer:output_type -> bank.v1.TransferResponse
+	4, // 7: bank.v1.Bank.ListTransfers:output_type -> bank.v1.StatementLine
+	6, // [6:8] is the sub-list for method output_type
+	4, // [4:6] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_bank_v1_bank_proto_init() }
@@ -234,7 +374,7 @@ func file_bank_v1_bank_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_bank_v1_bank_proto_rawDesc), len(file_bank_v1_bank_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

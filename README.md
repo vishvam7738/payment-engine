@@ -8,7 +8,7 @@ charging twice, even when a server is killed in the middle of a payment.
 Every push runs all the tests, including the ones that kill the worker. Click the
 badge and open the latest run to see the crash demo's output.
 
-Built with Go, PostgreSQL, Temporal and gRPC. Work in progress.
+Built with Go, PostgreSQL, Temporal, gRPC, Prometheus and Grafana. Work in progress.
 
 ```
             hold money                 ask the bank
@@ -18,12 +18,14 @@ Client ──► API ──► PostgreSQL    Temporal ──► Worker ──►
                                                   │    or return the money
                                                   └──► tell the merchant
                                                        (signed webhook)
+
+Once a day: compare every payment with the bank's own statement
 ```
 
 ## Run it
 
-Needs Go and Docker. Uses ports 5440, 7243, 8085, 8243 and 50061, and the demos
-also use 8086, 8087 and 50062.
+Needs Go and Docker. Uses ports 5440, 7243, 8085, 8088, 8243 and 50061. The
+demos also use 8086, 8087 and 50062, and the dashboards 3005 and 9095.
 
 ```
 make up          # start PostgreSQL and Temporal
@@ -34,13 +36,16 @@ make run         # start the API, the worker and the fake bank
 Then, in another terminal:
 
 ```
-make demo          # send one payment 50 times and see it charged once
-make demo-crash    # kill the worker in the middle of 20 payments
-make demo-refunds  # refund one payment 20 times at once, with the shop offline
-make test          # run every test
+make demo           # send one payment 50 times and see it charged once
+make demo-crash     # kill the worker in the middle of 20 payments
+make demo-refunds   # refund one payment 20 times at once, with the shop offline
+make demo-reconcile # plant five mistakes in the books and find them
+make dashboards     # start Prometheus and Grafana
+make test           # run every test
 ```
 
-See every payment's workflow at http://127.0.0.1:8243.
+See every payment's workflow at http://127.0.0.1:8243, and the dashboard at
+http://127.0.0.1:3005.
 
 ## API
 
@@ -199,6 +204,60 @@ while talking to the merchant, and if the worker dies, another one sends it afte
 **Why not use Temporal here too?** A payment has several steps to remember. A message
 has one, so a table is enough.
 
+## How mistakes are found
+
+The rest of this file is about preventing mistakes. Reconciliation assumes one got
+through anyway: a bug, a person editing the database, or the bank being wrong.
+
+Once a day, the worker asks the bank for its statement and compares every transfer
+with our records. It also checks our own books. `make reconcile` does it now.
+
+| Problem | Meaning |
+|---|---|
+| `unknown_to_us` | The bank made a transfer we have no record of |
+| `unknown_to_bank` | We finished a payment the bank has no record of |
+| `sent_twice` | The bank made two transfers for one payment |
+| `result_differs` | One side says it worked, the other says it did not |
+| `amount_differs` | The amounts are not the same |
+| `still_pending` | The bank decided over 5 minutes ago, but we have not finished |
+| `wrong_balance` | A balance is not the total of the account's entries |
+| `wrong_held_total` | Held money is not the total of what is pending |
+| `wrong_refund_total` | `refunded_amount` is not the total of the refunds |
+
+A mismatch stays open until a later check no longer finds it.
+
+**Why not fix them automatically?** The check knows that two records differ, not which
+one is right. Guessing would turn a visible problem into a hidden one.
+
+**How can it compare while payments keep changing?** By reading in the right order:
+
+- We save a payment before asking the bank. So if our side is read after the
+  statement, every transfer on it must already be here.
+- A payment can only be missing from the statement if it finished before the
+  statement was requested. Later ones are left for the next check.
+
+A test runs this check over and over while payments are being made, and any false
+alarm fails it.
+
+**What if the statement is cut off halfway?** The other half would look missing. gRPC
+says whether the stream ended properly. If it did not, nothing is saved and the check
+is tried again.
+
+**How far back does it look?** Far enough to cover everything that finished since the
+last check, however old it is, and every open mismatch.
+
+## What is measured
+
+`make dashboards` shows, among other things:
+
+- **Mismatches**, which should always be 0
+- **Oldest wait**, which grows if payments get stuck for any reason
+- **Results per second**, and why payments failed
+- **Response time** as p50 and p99, because an average hides slow requests
+
+Numbers that must be right, such as mismatches and pending payments, are read from the
+database. The rest are counted in memory, so a crash can lose a few.
+
 ## How a transfer works
 
 `Transfer` in `internal/ledger/ledger.go` does everything in one database
@@ -228,12 +287,18 @@ balance makes reads fast, and can always be checked against the entries.
 
 - Every payment locks the same held account for a moment, which will limit how many
   payments per second it can handle. Week 6 will measure this.
+- The daily check reads every payment and ledger entry. That is fine for thousands of
+  payments. Millions would need totals saved per day.
+- Nobody is called when something is wrong. The dashboard only shows it.
+- The dashboards read numbers from programs outside Docker, which works on a Mac. On
+  Linux, set `ADDR` and `METRICS_ADDR` to an address that Docker can reach.
 - Webhooks can be sent to any address, including ones inside a private network. That
   must be blocked before anyone else can use the API.
 - A merchant whose server hangs can keep all 8 senders busy for 15 seconds at a time,
   which delays messages to others.
 - The fake bank keeps its records in the same PostgreSQL server, in its own schema.
-  The engine never reads them. Only the tests and demos do, to compare the books.
+  The engine never reads them. It asks for a statement over gRPC. Only the tests and
+  demos touch them directly.
 
 ## Roadmap
 
@@ -241,5 +306,5 @@ balance makes reads fast, and can always be checked against the entries.
 - [x] Week 2: payment API with idempotency keys
 - [x] Week 3: fake bank and Temporal workflow
 - [x] Week 4: refunds and signed webhooks
-- [ ] Week 5: reconciliation and dashboards
+- [x] Week 5: reconciliation and dashboards
 - [ ] Week 6: load test, docs and demo

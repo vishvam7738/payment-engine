@@ -418,3 +418,22 @@ func TestSetWebhook(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsUseRoutesNotPaths(t *testing.T) {
+	c := newClient(t)
+	for _, path := range []string{"/v1/payments/-1", "/v1/payments/-2"} {
+		if _, err := c.do(t.Context(), "GET", path, "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := c.do(t.Context(), "GET", "/metrics", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.body, `engine_http_request_seconds_count{code="404",route="GET /v1/payments/{id}"}`) {
+		t.Error("the route was not measured")
+	}
+	if strings.Contains(res.body, "/v1/payments/-1") {
+		t.Error("a payment ID is part of a metric, so every payment would add a new one")
+	}
+}

@@ -15,7 +15,9 @@ import (
 	"github.com/vishvam7738/payment-engine/internal/db"
 	"github.com/vishvam7738/payment-engine/internal/env"
 	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/metrics"
 	"github.com/vishvam7738/payment-engine/internal/payments"
+	"github.com/vishvam7738/payment-engine/internal/reconcile"
 	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
@@ -32,6 +34,7 @@ type Config struct {
 	TemporalAddr string
 	BankAddr     string
 	Queue        string // workers and the API must use the same one
+	MetricsAddr  string // where the worker shows its metrics; empty turns them off
 }
 
 // ConfigFromEnv returns the settings for local development, unless environment
@@ -42,6 +45,7 @@ func ConfigFromEnv() Config {
 		TemporalAddr: env.Or("TEMPORAL_ADDR", "127.0.0.1:7243"),
 		BankAddr:     env.Or("BANK_ADDR", "127.0.0.1:50061"),
 		Queue:        env.Or("TASK_QUEUE", "payments"),
+		MetricsAddr:  env.Or("METRICS_ADDR", ""),
 	}
 }
 
@@ -58,7 +62,8 @@ func NewTemporalClient(cfg Config, log *slog.Logger) (client.Client, error) {
 	return c, nil
 }
 
-// RunWorker finishes payments and refunds, and sends webhooks, until ctx ends.
+// RunWorker finishes payments and refunds, sends webhooks and checks the books
+// once a day, until ctx ends.
 func RunWorker(ctx context.Context, cfg Config, log *slog.Logger) error {
 	pool, err := db.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -87,9 +92,18 @@ func RunWorker(ctx context.Context, cfg Config, log *slog.Logger) error {
 	defer w.Stop()
 	log.Info("worker started", "queue", cfg.Queue)
 
-	var sending sync.WaitGroup
-	sending.Go(func() { webhooks.New(pool, log).Run(ctx) })
-	defer sending.Wait()
+	var background sync.WaitGroup
+	defer background.Wait()
+	background.Go(func() { webhooks.New(pool, log).Run(ctx) })
+	background.Go(func() { reconcile.New(pool, bankClient, log).RunDaily(ctx) })
+	if cfg.MetricsAddr != "" {
+		background.Go(func() {
+			// Payments matter more than charts, so carry on without them.
+			if err := metrics.Serve(ctx, cfg.MetricsAddr, pool, log); err != nil {
+				log.Error("no metrics from this worker", "error", err)
+			}
+		})
+	}
 
 	ticker := time.NewTicker(sweepInterval)
 	defer ticker.Stop()

@@ -14,7 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/metrics"
 	"github.com/vishvam7738/payment-engine/internal/payments"
 	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
@@ -40,6 +43,7 @@ func New(l *ledger.Ledger, p *payments.Service, w *webhooks.Service, log *slog.L
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	mux.Handle("GET /metrics", promhttp.Handler())
 	mux.HandleFunc("POST /v1/accounts", s.handle(s.openAccount))
 	mux.HandleFunc("GET /v1/accounts/{id}", s.handle(s.getAccount))
 	mux.HandleFunc("PUT /v1/accounts/{id}/webhook", s.handle(s.setWebhook))
@@ -63,9 +67,26 @@ func badRequest(format string, args ...any) error {
 	return &apiError{http.StatusBadRequest, "invalid_request", fmt.Sprintf(format, args...)}
 }
 
-// handle adds a time limit and turns returned errors into JSON responses.
+// statusWriter remembers the status code of the response.
+type statusWriter struct {
+	http.ResponseWriter
+	code int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.code = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// handle adds a time limit, measures the request and turns returned errors into
+// JSON responses.
 func (s *server) handle(h func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+	return func(rw http.ResponseWriter, r *http.Request) {
+		start, w := time.Now(), &statusWriter{rw, http.StatusOK}
+		defer func() {
+			// The pattern, not the path: every payment ID would be a new series.
+			metrics.HTTPSeconds.WithLabelValues(r.Pattern, strconv.Itoa(w.code)).Observe(time.Since(start).Seconds())
+		}()
 		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 		defer cancel()
 

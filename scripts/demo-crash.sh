@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export ADDR=127.0.0.1:8086 BANK_ADDR=127.0.0.1:50062 TASK_QUEUE="crash-demo-$(date +%s)"
+export ADDR=127.0.0.1:8086 BANK_ADDR=127.0.0.1:50062 METRICS_ADDR=127.0.0.1:0 TASK_QUEUE="crash-demo-$(date +%s)"
 url="http://$ADDR"
 logs=$(mktemp -d)
 

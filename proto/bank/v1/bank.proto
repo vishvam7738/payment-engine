@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package bank.v1;
 
+import "google/protobuf/timestamp.proto";
+
 option go_package = "github.com/vishvam7738/payment-engine/internal/bank/bankpb";
 
 // Bank stands in for a real bank, which is slow and sometimes fails.
@@ -12,6 +14,10 @@ service Bank {
   // money. If a call fails or times out the result is UNKNOWN, not failed: the
   // money may have moved. Call again with the same reference to find out.
   rpc Transfer(TransferRequest) returns (TransferResponse);
+
+  // ListTransfers is the bank statement: every transfer made since a time,
+  // oldest first. It is complete only if the stream ends without an error.
+  rpc ListTransfers(ListTransfersRequest) returns (stream StatementLine);
 }
 
 message TransferRequest {
@@ -27,4 +33,16 @@ message TransferResponse {
   }
   string transfer_id = 1;
   Status status = 2;
+}
+
+message ListTransfersRequest {
+  google.protobuf.Timestamp since = 1;
+}
+
+message StatementLine {
+  string transfer_id = 1;
+  string reference = 2;
+  int64 amount = 3; // paise
+  TransferResponse.Status status = 4;
+  google.protobuf.Timestamp created_at = 5;
 }

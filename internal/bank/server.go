@@ -10,8 +10,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/vishvam7738/payment-engine/internal/bank/bankpb"
 )
@@ -79,14 +81,49 @@ func (s *Server) save(ctx context.Context, req *bankpb.TransferRequest) (*bankpb
 		return nil, status.Error(codes.AlreadyExists, "reference was used for a different amount")
 	}
 
-	response := &bankpb.TransferResponse{
-		TransferId: fmt.Sprintf("bank-%d", id),
-		Status:     bankpb.TransferResponse_STATUS_DECLINED,
+	return &bankpb.TransferResponse{TransferId: transferID(id), Status: answer(approved)}, nil
+}
+
+func (s *Server) ListTransfers(req *bankpb.ListTransfersRequest, stream grpc.ServerStreamingServer[bankpb.StatementLine]) error {
+	rows, err := s.pool.Query(stream.Context(), `
+		SELECT id, reference, amount, approved, created_at FROM bank.transfers
+		WHERE created_at >= $1 ORDER BY id`, req.GetSince().AsTime())
+	if err != nil {
+		return status.Errorf(codes.Internal, "read transfers: %v", err)
 	}
+	defer rows.Close()
+	cutOff := chance(s.chaos.RefuseRate) // stop after the first line
+	for rows.Next() {
+		var id, amount int64
+		var reference string
+		var approved bool
+		var createdAt time.Time
+		if err := rows.Scan(&id, &reference, &amount, &approved, &createdAt); err != nil {
+			return status.Errorf(codes.Internal, "read transfers: %v", err)
+		}
+		if err := stream.Send(&bankpb.StatementLine{
+			TransferId: transferID(id), Reference: reference, Amount: amount,
+			Status: answer(approved), CreatedAt: timestamppb.New(createdAt),
+		}); err != nil {
+			return err
+		}
+		if cutOff {
+			return status.Error(codes.Unavailable, "bank is busy")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return status.Errorf(codes.Internal, "read transfers: %v", err)
+	}
+	return nil
+}
+
+func transferID(id int64) string { return fmt.Sprintf("bank-%d", id) }
+
+func answer(approved bool) bankpb.TransferResponse_Status {
 	if approved {
-		response.Status = bankpb.TransferResponse_STATUS_APPROVED
+		return bankpb.TransferResponse_STATUS_APPROVED
 	}
-	return response, nil
+	return bankpb.TransferResponse_STATUS_DECLINED
 }
 
 func chance(rate float64) bool { return rand.Float64() < rate }

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/metrics"
 	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
@@ -55,11 +56,12 @@ type Request struct {
 type Payment struct {
 	ID int64 `json:"id"`
 	Request
-	Status         Status    `json:"status"`
-	FailureReason  *string   `json:"failure_reason,omitempty"`
-	RefundedAmount int64     `json:"refunded_amount"` // includes refunds in progress
-	BankTransferID *string   `json:"bank_transfer_id,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	Status         Status     `json:"status"`
+	FailureReason  *string    `json:"failure_reason,omitempty"`
+	RefundedAmount int64      `json:"refunded_amount"` // includes refunds in progress
+	BankTransferID *string    `json:"bank_transfer_id,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 }
 
 // Starter starts the background work that finishes a pending payment or refund.
@@ -80,12 +82,14 @@ func New(pool *pgxpool.Pool, l *ledger.Ledger, starter Starter, log *slog.Logger
 	return &Service{pool: pool, ledger: l, starter: starter, log: log}
 }
 
-const columns = `id, customer_id, merchant_id, amount, description, status, failure_reason, refunded_amount, bank_transfer_id, created_at`
+const columns = `id, customer_id, merchant_id, amount, description, status, failure_reason, refunded_amount, bank_transfer_id,
+	created_at, finished_at`
 
 func scan(row pgx.Row) (Payment, error) {
 	var p Payment
 	err := row.Scan(&p.ID, &p.CustomerID, &p.MerchantID, &p.Amount, &p.Description,
-		&p.Status, &p.FailureReason, &p.RefundedAmount, &p.BankTransferID, &p.CreatedAt)
+		&p.Status, &p.FailureReason, &p.RefundedAmount, &p.BankTransferID,
+		&p.CreatedAt, &p.FinishedAt)
 	return p, err
 }
 
@@ -135,8 +139,12 @@ func (s *Service) Create(ctx context.Context, key string, req Request) (p Paymen
 		return Payment{}, false, fmt.Errorf("create payment: %w", err)
 	}
 
-	if !replayed && p.Status == StatusPending {
-		s.startNow(ctx, s.paymentWork(), p.ID)
+	if !replayed {
+		if p.Status == StatusPending {
+			s.startNow(ctx, s.paymentWork(), p.ID)
+		} else {
+			p.measure()
+		}
 	}
 	return p, replayed, nil
 }
@@ -206,7 +214,7 @@ func (s *Service) Settle(ctx context.Context, id int64, bankTransferID string) e
 			return Payment{}, err
 		}
 		return scan(tx.QueryRow(ctx, `
-			UPDATE payments SET status = $2, ledger_transaction_id = $3, bank_transfer_id = $4
+			UPDATE payments SET status = $2, ledger_transaction_id = $3, bank_transfer_id = $4, finished_at = now()
 			WHERE id = $1 RETURNING `+columns, p.ID, StatusSucceeded, transactionID, bankTransferID))
 	})
 }
@@ -221,7 +229,8 @@ func (s *Service) Release(ctx context.Context, id int64, bankTransferID string) 
 			return Payment{}, err
 		}
 		return scan(tx.QueryRow(ctx, `
-			UPDATE payments SET status = $2, failure_reason = $3, release_transaction_id = $4, bank_transfer_id = $5
+			UPDATE payments SET status = $2, failure_reason = $3, release_transaction_id = $4, bank_transfer_id = $5,
+				finished_at = now()
 			WHERE id = $1 RETURNING `+columns, p.ID, StatusFailed, ReasonBankDeclined, transactionID, bankTransferID))
 	})
 }
@@ -230,12 +239,14 @@ func (s *Service) Release(ctx context.Context, id int64, bankTransferID string) 
 // saves the result. If an earlier attempt already did that, it does nothing.
 func (s *Service) finish(ctx context.Context, id int64, want Status,
 	move func(tx pgx.Tx, p Payment, heldID int64) (Payment, error)) error {
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		p, err := lock(ctx, tx, id)
-		if err != nil {
+	var p Payment
+	already := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) (err error) {
+		if p, err = lock(ctx, tx, id); err != nil {
 			return err
 		}
 		if p.Status == want {
+			already = true
 			return nil
 		}
 		if p.Status != StatusPending {
@@ -253,7 +264,15 @@ func (s *Service) finish(ctx context.Context, id int64, want Status,
 	if err != nil {
 		return fmt.Errorf("finish payment %d as %s: %w", id, want, err)
 	}
+	if !already {
+		p.measure()
+	}
 	return nil
+}
+
+// measure must only be called once the result is saved.
+func (p Payment) measure() {
+	metrics.Finished("payment", string(p.Status), p.FailureReason, p.FinishedAt.Sub(p.CreatedAt))
 }
 
 // lock returns the payment and stops other changes to it, and to its refunds,
@@ -330,7 +349,7 @@ func (s *Service) hold(ctx context.Context, tx pgx.Tx, p Payment) (Payment, erro
 			p.ID, transactionID)
 	case errors.Is(err, ledger.ErrInsufficientFunds):
 		row = tx.QueryRow(ctx,
-			`UPDATE payments SET status = $2, failure_reason = $3 WHERE id = $1 RETURNING `+columns,
+			`UPDATE payments SET status = $2, failure_reason = $3, finished_at = now() WHERE id = $1 RETURNING `+columns,
 			p.ID, StatusFailed, ReasonInsufficientFunds)
 	default:
 		return Payment{}, err

@@ -3,6 +3,7 @@ name: payment-engine
 services:
   postgres:
     image: postgres:16-alpine
+    command: postgres -c max_connections=300 # the tests run many programs at once
     environment:
       POSTGRES_USER: payment
       POSTGRES_PASSWORD: payment # local development only
@@ -33,6 +34,49 @@ services:
       timeout: 3s
       retries: 30
 
+  # Only started by `make dashboards`.
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [dashboards]
+    ports:
+      - "127.0.0.1:9095:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheusdata:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # the API and worker run outside Docker
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [dashboards]
+    environment: # anyone on this machine can look, and nobody can log in
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dashboards/payment-engine.json
+    ports:
+      - "127.0.0.1:3005:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
 volumes:
   pgdata:
   temporaldata:
+  prometheusdata:

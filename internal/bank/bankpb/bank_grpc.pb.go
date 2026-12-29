@@ -19,7 +19,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Bank_Transfer_FullMethodName = "/bank.v1.Bank/Transfer"
+	Bank_Transfer_FullMethodName      = "/bank.v1.Bank/Transfer"
+	Bank_ListTransfers_FullMethodName = "/bank.v1.Bank/ListTransfers"
 )
 
 // BankClient is the client API for Bank service.
@@ -34,6 +35,9 @@ type BankClient interface {
 	// money. If a call fails or times out the result is UNKNOWN, not failed: the
 	// money may have moved. Call again with the same reference to find out.
 	Transfer(ctx context.Context, in *TransferRequest, opts ...grpc.CallOption) (*TransferResponse, error)
+	// ListTransfers is the bank statement: every transfer made since a time,
+	// oldest first. It is complete only if the stream ends without an error.
+	ListTransfers(ctx context.Context, in *ListTransfersRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StatementLine], error)
 }
 
 type bankClient struct {
@@ -54,6 +58,25 @@ func (c *bankClient) Transfer(ctx context.Context, in *TransferRequest, opts ...
 	return out, nil
 }
 
+func (c *bankClient) ListTransfers(ctx context.Context, in *ListTransfersRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StatementLine], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Bank_ServiceDesc.Streams[0], Bank_ListTransfers_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ListTransfersRequest, StatementLine]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Bank_ListTransfersClient = grpc.ServerStreamingClient[StatementLine]
+
 // BankServer is the server API for Bank service.
 // All implementations must embed UnimplementedBankServer
 // for forward compatibility.
@@ -66,6 +89,9 @@ type BankServer interface {
 	// money. If a call fails or times out the result is UNKNOWN, not failed: the
 	// money may have moved. Call again with the same reference to find out.
 	Transfer(context.Context, *TransferRequest) (*TransferResponse, error)
+	// ListTransfers is the bank statement: every transfer made since a time,
+	// oldest first. It is complete only if the stream ends without an error.
+	ListTransfers(*ListTransfersRequest, grpc.ServerStreamingServer[StatementLine]) error
 	mustEmbedUnimplementedBankServer()
 }
 
@@ -78,6 +104,9 @@ type UnimplementedBankServer struct{}
 
 func (UnimplementedBankServer) Transfer(context.Context, *TransferRequest) (*TransferResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Transfer not implemented")
+}
+func (UnimplementedBankServer) ListTransfers(*ListTransfersRequest, grpc.ServerStreamingServer[StatementLine]) error {
+	return status.Error(codes.Unimplemented, "method ListTransfers not implemented")
 }
 func (UnimplementedBankServer) mustEmbedUnimplementedBankServer() {}
 func (UnimplementedBankServer) testEmbeddedByValue()              {}
@@ -118,6 +147,17 @@ func _Bank_Transfer_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Bank_ListTransfers_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ListTransfersRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BankServer).ListTransfers(m, &grpc.GenericServerStream[ListTransfersRequest, StatementLine]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Bank_ListTransfersServer = grpc.ServerStreamingServer[StatementLine]
+
 // Bank_ServiceDesc is the grpc.ServiceDesc for Bank service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -130,6 +170,12 @@ var Bank_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Bank_Transfer_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "ListTransfers",
+			Handler:       _Bank_ListTransfers_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "bank/v1/bank.proto",
 }

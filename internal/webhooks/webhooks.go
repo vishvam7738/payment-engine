@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/metrics"
 )
 
 const (
@@ -140,8 +141,10 @@ func (s *Service) SendNext(ctx context.Context) (found bool, err error) {
 	// Once claimed, finish the attempt even if the worker is stopping.
 	ctx = context.WithoutCancel(ctx)
 	if sendErr := s.send(ctx, e); sendErr != nil {
+		metrics.WebhookAttempts.WithLabelValues("failed").Inc()
 		err = s.retryLater(ctx, e, sendErr)
 	} else {
+		metrics.WebhookAttempts.WithLabelValues("delivered").Inc()
 		_, err = s.pool.Exec(ctx, `
 			UPDATE webhook_events SET delivered_at = now(), next_attempt_at = NULL, last_error = NULL
 			WHERE id = $1 AND delivered_at IS NULL`, e.id)

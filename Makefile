@@ -1,16 +1,22 @@
-.PHONY: up down migrate run demo demo-crash demo-refunds psql proto test
+.PHONY: up down migrate run dashboards reconcile demo demo-crash demo-refunds demo-reconcile psql proto test
 
 up: ## Start PostgreSQL and Temporal, and wait until they are ready
 	docker compose up -d --wait
 
 down: ## Stop them (data is kept)
-	docker compose down
+	docker compose --profile dashboards down
 
 migrate: ## Apply database migrations
 	go run ./cmd/migrate
 
 run: ## Start the API, the worker and the fake bank
 	./scripts/run.sh
+
+dashboards: ## Start Prometheus and Grafana, then open http://127.0.0.1:3005
+	docker compose --profile dashboards up -d --wait
+
+reconcile: ## Compare our books with the bank's now (needs `make run` in another terminal)
+	go run ./cmd/reconcile
 
 demo: ## Send one payment 50 times (needs `make run` in another terminal)
 	./scripts/demo.sh
@@ -20,6 +26,9 @@ demo-crash: ## Kill the worker in the middle of 20 payments
 
 demo-refunds: ## Refund one payment 20 times at once (needs `make run` in another terminal)
 	./scripts/demo-refunds.sh
+
+demo-reconcile: ## Plant mistakes in both books and find them (needs `make run`)
+	./scripts/demo-reconcile.sh
 
 psql: ## Open a database shell
 	docker compose exec postgres psql -U payment payment_engine

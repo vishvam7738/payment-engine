@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vishvam7738/payment-engine/internal/ledger"
+	"github.com/vishvam7738/payment-engine/internal/metrics"
 	"github.com/vishvam7738/payment-engine/internal/webhooks"
 )
 
@@ -32,18 +33,20 @@ type RefundRequest struct {
 type Refund struct {
 	ID int64 `json:"id"`
 	RefundRequest
-	Status         Status    `json:"status"`
-	FailureReason  *string   `json:"failure_reason,omitempty"`
-	BankTransferID *string   `json:"bank_transfer_id,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
+	Status         Status     `json:"status"`
+	FailureReason  *string    `json:"failure_reason,omitempty"`
+	BankTransferID *string    `json:"bank_transfer_id,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 }
 
-const refundColumns = `id, payment_id, amount, reason, status, failure_reason, bank_transfer_id, created_at`
+const refundColumns = `id, payment_id, amount, reason, status, failure_reason, bank_transfer_id,
+	created_at, finished_at`
 
 func scanRefund(row pgx.Row) (Refund, error) {
 	var r Refund
 	err := row.Scan(&r.ID, &r.PaymentID, &r.Amount, &r.Reason,
-		&r.Status, &r.FailureReason, &r.BankTransferID, &r.CreatedAt)
+		&r.Status, &r.FailureReason, &r.BankTransferID, &r.CreatedAt, &r.FinishedAt)
 	return r, err
 }
 
@@ -87,8 +90,12 @@ func (s *Service) CreateRefund(ctx context.Context, key string, req RefundReques
 		return Refund{}, false, fmt.Errorf("create refund: %w", err)
 	}
 
-	if !replayed && r.Status == StatusPending {
-		s.startNow(ctx, s.refundWork(), r.ID)
+	if !replayed {
+		if r.Status == StatusPending {
+			s.startNow(ctx, s.refundWork(), r.ID)
+		} else {
+			r.measure()
+		}
 	}
 	return r, replayed, nil
 }
@@ -131,7 +138,7 @@ func (s *Service) holdRefund(ctx context.Context, tx pgx.Tx, p Payment, r Refund
 // answer even if the refund would be allowed by then.
 func rejectRefund(ctx context.Context, tx pgx.Tx, p Payment, r Refund, reason string) (Refund, error) {
 	r, err := scanRefund(tx.QueryRow(ctx,
-		`UPDATE refunds SET status = $2, failure_reason = $3 WHERE id = $1 RETURNING `+refundColumns,
+		`UPDATE refunds SET status = $2, failure_reason = $3, finished_at = now() WHERE id = $1 RETURNING `+refundColumns,
 		r.ID, StatusFailed, reason))
 	if err != nil {
 		return Refund{}, fmt.Errorf("save refund: %w", err)
@@ -149,7 +156,7 @@ func (s *Service) SettleRefund(ctx context.Context, id int64, bankTransferID str
 			return Refund{}, err
 		}
 		return scanRefund(tx.QueryRow(ctx, `
-			UPDATE refunds SET status = $2, ledger_transaction_id = $3, bank_transfer_id = $4
+			UPDATE refunds SET status = $2, ledger_transaction_id = $3, bank_transfer_id = $4, finished_at = now()
 			WHERE id = $1 RETURNING `+refundColumns, r.ID, StatusSucceeded, transactionID, bankTransferID))
 	})
 }
@@ -167,7 +174,8 @@ func (s *Service) ReleaseRefund(ctx context.Context, id int64, bankTransferID st
 			return Refund{}, err
 		}
 		return scanRefund(tx.QueryRow(ctx, `
-			UPDATE refunds SET status = $2, failure_reason = $3, release_transaction_id = $4, bank_transfer_id = $5
+			UPDATE refunds SET status = $2, failure_reason = $3, release_transaction_id = $4, bank_transfer_id = $5,
+				finished_at = now()
 			WHERE id = $1 RETURNING `+refundColumns, r.ID, StatusFailed, ReasonBankDeclined, transactionID, bankTransferID))
 	})
 }
@@ -176,9 +184,10 @@ func (s *Service) ReleaseRefund(ctx context.Context, id int64, bankTransferID st
 // every change to a payment's refunds goes through the same lock.
 func (s *Service) finishRefund(ctx context.Context, id int64, want Status,
 	move func(tx pgx.Tx, p Payment, r Refund, heldID int64) (Refund, error)) error {
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		r, err := getRefund(ctx, tx, id)
-		if err != nil {
+	var r Refund
+	already := false
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) (err error) {
+		if r, err = getRefund(ctx, tx, id); err != nil {
 			return err
 		}
 		p, err := lock(ctx, tx, r.PaymentID)
@@ -190,6 +199,7 @@ func (s *Service) finishRefund(ctx context.Context, id int64, want Status,
 			return err
 		}
 		if r.Status == want {
+			already = true
 			return nil
 		}
 		if r.Status != StatusPending {
@@ -207,7 +217,15 @@ func (s *Service) finishRefund(ctx context.Context, id int64, want Status,
 	if err != nil {
 		return fmt.Errorf("finish refund %d as %s: %w", id, want, err)
 	}
+	if !already {
+		r.measure()
+	}
 	return nil
+}
+
+// measure must only be called once the result is saved.
+func (r Refund) measure() {
+	metrics.Finished("refund", string(r.Status), r.FailureReason, r.FinishedAt.Sub(r.CreatedAt))
 }
 
 // GetRefund returns one refund.
