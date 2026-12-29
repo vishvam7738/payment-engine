@@ -93,7 +93,8 @@ func (s *Service) Run(ctx context.Context) (Report, error) {
 	return report, err
 }
 
-// run does nothing if the last run is newer than minAge.
+// run does nothing if minAge is set and the last run is newer than that, or is
+// still going.
 //
 // It is one database transaction, so a failed run saves nothing. The transaction
 // stays open while the bank sends its statement, but it holds no lock that a
@@ -103,19 +104,8 @@ func (s *Service) run(ctx context.Context, minAge time.Duration) (report Report,
 	defer cancel()
 
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, runLock); err != nil {
+		if due, err := takeTurn(ctx, tx, minAge); err != nil || !due {
 			return err
-		}
-		if minAge > 0 {
-			var recent bool
-			if err := tx.QueryRow(ctx, `
-				SELECT EXISTS (SELECT 1 FROM reconciliation_runs WHERE started_at > now() - $1::interval)`,
-				minAge).Scan(&recent); err != nil {
-				return err
-			}
-			if recent {
-				return nil
-			}
 		}
 		ran = true
 
@@ -161,6 +151,24 @@ func (s *Service) run(ctx context.Context, minAge time.Duration) (report Report,
 		return Report{}, false, fmt.Errorf("reconcile: %w", err)
 	}
 	return report, ran, nil
+}
+
+// takeTurn makes runs happen one at a time, and reports whether this one should
+// go ahead.
+func takeTurn(ctx context.Context, tx pgx.Tx, minAge time.Duration) (due bool, err error) {
+	if minAge == 0 {
+		_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, runLock)
+		return err == nil, err
+	}
+	// Do not wait for another worker's run: that would only keep a database
+	// connection busy, and there is nothing left to do afterwards.
+	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock($1)`, runLock).Scan(&due); err != nil || !due {
+		return false, err
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT NOT EXISTS (SELECT 1 FROM reconciliation_runs WHERE started_at > now() - $1::interval)`,
+		minAge).Scan(&due)
+	return due, err
 }
 
 // startOfStatement goes back far enough to cover everything that finished since

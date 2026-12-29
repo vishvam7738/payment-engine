@@ -25,6 +25,11 @@ jobs:
         run: make up
       # Some of these kill the worker with `kill -9` in the middle of its work.
       - name: Run every test
-        run: make test
+        run: |
+          make test 2>&1 | tee test.log && exit 0
+          # Show what failed on the run's page, which needs no login.
+          grep -A4 -E '^ *--- FAIL|^panic|DATA RACE' test.log | head -30 | sed 's/^/::error::/'
+          exit 1
+        shell: bash # stops at a failed test even though its output goes through tee
       - name: Show the crash demo
         run: make migrate demo-crash
